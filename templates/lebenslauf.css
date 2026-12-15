@@ -1,115 +1,154 @@
-/* Lebenslauf – Print-Layout (A4) */
+/* Lebenslauf – Print-Layout (A4), tabellarisch nach DIN-Art:
+   links eine schmale Zeitspalte, rechts Titel, Organisation und Bullets. */
 
 @page {
   size: A4;
-  margin: 14mm 20mm 14mm 20mm;
+  margin: 13mm 16mm 12mm 20mm;
 }
 
 :root {
-  --akzent: #1f2d3d;
-  --text: #1a1a1a;
-  --grau: #555;
-  --linie: #d0d5db;
+  --text: #111;
+  --grau: #333;
+  --linie: #111;
+  --zeitspalte: 39mm; /* Breite der Datums-/Label-Spalte inkl. Abstand */
 }
 
 * { box-sizing: border-box; }
 
 body {
-  font-family: "Helvetica Neue", Arial, "Liberation Sans", "Segoe UI", sans-serif;
+  font-family: Calibri, Carlito, "Segoe UI", Arial, "Liberation Sans", sans-serif;
   color: var(--text);
-  font-size: 10.5pt;
-  line-height: 1.45;
+  font-size: 10pt;
+  line-height: 1.3;
   margin: 0;
 }
 
 .dokument { max-width: 100%; }
 
-/* Kopfbereich: linke Spalte (Name, Kontakt, Kurzprofil), rechts das Foto.
-   Das Foto liegt in einer eigenen Spalte – keine Trennlinie kreuzt es. */
+/* Kopfbereich: links Name, Kurzprofil, Kontakt; rechts das Foto. Die
+   Unterkante des Fotos schließt mit der letzten Kontaktzeile ab. */
 .kopf {
   display: flex;
   justify-content: space-between;
-  align-items: flex-start;
+  align-items: flex-end;
   gap: 8mm;
-  margin-bottom: 5mm;
+  margin-bottom: 2mm;
 }
 
 .kopf-text { flex: 1 1 auto; }
 
 .foto {
   flex: 0 0 auto;
-  width: 36mm;
-  height: 47mm;
+  width: 38mm;
+  height: 47.5mm;
   object-fit: cover;
-  border-radius: 1mm;
+  object-position: 50% 20%;
+  margin-bottom: 1.4mm;
 }
 
-/* Kopf: Name als H1 */
 h1 {
-  font-size: 22pt;
+  font-size: 20pt;
   font-weight: 700;
-  letter-spacing: 0.2px;
-  color: var(--akzent);
+  letter-spacing: 0.3pt;
   margin: 0 0 2mm 0;
 }
 
-.kontakt {
-  color: var(--grau);
-  font-size: 9.5pt;
+.profil {
+  font-style: italic;
+  max-width: 110mm;
   margin: 0 0 3mm 0;
 }
 
-/* Kurzprofil-Text im Kopf */
-.profil {
+.kontakt {
+  font-size: 10pt;
+  line-height: 1.45;
   margin: 0;
 }
 
 h2 {
   font-size: 12pt;
   font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.6px;
-  color: var(--akzent);
-  border-bottom: 1.2px solid var(--linie);
-  padding-bottom: 1.2mm;
+  border-bottom: 0.6pt solid var(--linie);
+  padding-bottom: 1mm;
   margin: 4.5mm 0 2mm 0;
 }
 
+/* Ein Abschnitt, der auf einer neuen Seite beginnen soll:
+   <h2 class="neue-seite">Kenntnisse</h2> */
+h2.neue-seite { break-before: page; margin-top: 0; }
+
+/* Station: ### <span class="zeit">03/2025 – 09/2026</span> Titel
+   Die Zeit steht in der linken Spalte, alles andere rückt in die rechte.
+   Vorlagen ohne .zeit behalten das einspaltige Layout. */
 h3 {
-  font-size: 10.5pt;
+  position: relative;
+  font-size: 10pt;
   font-weight: 700;
-  margin: 2.6mm 0 0.5mm 0;
+  margin: 2.2mm 0 0 0;
 }
 
-/* Zeitraum/Firma-Zeile direkt unter H3 */
-h3 + p {
-  color: var(--grau);
-  font-size: 9.5pt;
-  margin: 0 0 1.2mm 0;
+h3 + p { font-style: italic; margin: 0 0 0.8mm 0; }
+
+.dokument:has(h3 .zeit) h3,
+.dokument:has(h3 .zeit) h3 ~ p,
+.dokument:has(h3 .zeit) h3 ~ ul { margin-left: var(--zeitspalte); }
+
+h3 .zeit {
+  position: absolute;
+  left: calc(-1 * var(--zeitspalte));
+  width: calc(var(--zeitspalte) - 5mm);
+  font-weight: 400;
 }
 
-p { margin: 0 0 1.6mm 0; }
+p { margin: 0 0 1.2mm 0; }
 
-ul { margin: 0.8mm 0 1.6mm 0; padding-left: 5mm; }
-li { margin: 0 0 0.8mm 0; }
+ul { margin: 0.8mm 0 1.2mm 0; padding-left: 4mm; }
+li { margin: 0 0 0.4mm 0; }
 
-a { color: var(--akzent); text-decoration: none; }
+/* Zweispaltige Liste ohne Bullets (Kenntnisse, Sprachen …):
+   <div class="tabelle">  (Leerzeile)  - **Methoden:** …  (Leerzeile)  </div>
+   Das fett gesetzte Label steht in der linken Spalte. */
+.tabelle ul { list-style: none; padding-left: 0; margin-left: 0; }
+.tabelle li {
+  position: relative;
+  padding-left: var(--zeitspalte);
+  margin-bottom: 1.6mm;
+}
+/* Mehrere Einträge zu einem Label als eingerückte Unterliste:
+   - **Zertifikate**
+     - Zertifikat A
+     - Zertifikat B */
+.tabelle li > ul { list-style: disc; padding-left: 4mm; margin: 0; }
+.tabelle li > ul > li { padding-left: 0; margin-bottom: 0.4mm; }
+.tabelle li > strong:first-child {
+  position: absolute;
+  left: 0;
+  width: calc(var(--zeitspalte) - 5mm);
+  font-weight: 400;
+}
+
+a { color: inherit; text-decoration: none; }
 
 hr {
   border: none;
-  border-top: 1px solid var(--linie);
+  border-top: 0.6pt solid var(--linie);
   margin: 4mm 0;
 }
 
-/* Erfahrungs-/Ausbildungsblöcke möglichst nicht über Seitenumbruch reißen */
+/* Stationen möglichst nicht über einen Seitenumbruch reißen */
 h2, h3 { break-after: avoid; }
-h3 + p, ul { break-inside: avoid; }
+h3 + p, ul, .tabelle li { break-inside: avoid; }
 
 strong { font-weight: 700; }
-em { font-style: italic; color: var(--grau); }
+em { font-style: italic; }
 
-/* Ort/Datum und Unterschrift am Ende */
+/* Ort/Datum, Unterschrift auf einer Linie, Name darunter */
 .signatur { margin-top: 6mm; break-inside: avoid; }
-.signatur .ort-datum { font-size: 9.5pt; color: var(--grau); margin: 0 0 1mm 0; }
-.unterschrift { width: 42mm; height: auto; display: block; margin: 0; }
-.signatur .name { font-size: 10.5pt; margin: 0.5mm 0 0 0; }
+.signatur .ort-datum { margin: 0; }
+.unterschrift { width: 45mm; height: auto; display: block; margin: 2mm 0 -1mm 2mm; }
+.signatur .name {
+  width: 60mm;
+  border-top: 0.6pt solid var(--linie);
+  padding-top: 1mm;
+  margin: 0;
+}
