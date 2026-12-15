@@ -818,6 +818,17 @@ in your own layout. Everything is per client and lives in the database (backups 
 
 Layout comes from `templates/lebenslauf.css` and `templates/anschreiben.css` (A4, print CSS).
 
+The CV layout is tabular: a narrow left column for dates and labels, the content on the right.
+Three conventions in the CV template drive it (see `templates/lebenslauf.example.md`):
+
+| Markdown | Renders as |
+|---|---|
+| `### <span class="zeit">03/2025 – 09/2026</span> Title, Company` + next line `Organisation, Ort` | Date in the left column, bold title, italic organisation line, then the bullets |
+| `<div class="tabelle">` around a list of `- **Label** text` (blank lines inside the div) | Label in the left column, text on the right; a nested list under a label gets bullets |
+| `<h2 class="neue-seite">…</h2>` | Section starts on a new page |
+
+A template without `<span class="zeit">` keeps the single-column layout.
+
 ### In the job window
 
 1. Optional notes for this application (motivation, what to emphasise, salary expectation).
