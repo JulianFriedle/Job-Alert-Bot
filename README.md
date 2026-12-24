@@ -287,7 +287,7 @@ Behavior is controlled by environment variables (all optional — defaults shown
 | `CHROME_PATH` | — | Chrome/Chromium binary for the document PDFs, only needed when Playwright's bundled browser is missing (not in the settings form) |
 | `MIN_RELEVANCE_SCORE` | `4` | Min AI score (1–10) for a job to count as relevant |
 | `MIN_DESCRIPTION_CHARS` | `300` | Jobs with a shorter description are not sent to Claude (see [Pre-filters](#pre-filters-configfiltersjson)). `0` = off |
-| `CRON_SCHEDULE` | `0 * * * *` | Scheduler cadence (node-cron syntax) |
+| `CRON_SCHEDULE` | `0 * * * *` | Scheduler cadence (node-cron syntax). The GUI rejects an invalid expression; one typed into `.env` by hand makes the scheduler log an error and run on the default |
 | `EXPIRY_THRESHOLD_HOURS` | `72` | Hours unseen before a notified job is marked expired |
 | `ANALYSIS_CONCURRENCY` | `2` | Parallel Claude analysis requests |
 | `SCRAPE_CONCURRENCY` | `4` | Parallel browser workers when scraping sources (one browser each) |
@@ -296,6 +296,7 @@ Behavior is controlled by environment variables (all optional — defaults shown
 | `SOURCE_HOST_GAP_MS` | `2000` | Same, between two source scrapes that share a host |
 | `PLATFORM_DESC_HOST_GAP_MS` | `2500` | Same, for the job boards (LinkedIn/StepStone/Indeed) |
 | `GUI_PORT` | `3000` | Port for the web GUI |
+| `GUI_ALLOWED_HOSTS` | — | Host names the GUI answers to **without a login**, comma-separated. `localhost`, IP addresses, names without a dot and `.local` / `.lan` / `.internal` always work; any other name you open the GUI under (own domain, Tailscale name) must be listed, otherwise the API answers 403. Not needed with `AUTH_ENABLED=true` |
 | `GUI_HOST` | *(all interfaces)* | Address the GUI binds to, e.g. `127.0.0.1` to keep it off the network. Not in the settings form. The desktop app sets it to `127.0.0.1` |
 | `APP_DATA_DIR` | *(project folder)* | Moves all writable state (`.env`, `config/`, `data/`, `logs/`) into this folder. Must be set in the real environment, not in `.env` (it decides where `.env` is read from). The desktop app sets it to the per-user app-data folder |
 | `ISSUE_REPO` | `JulianFriedle/Job-Alert-Bot` | GitHub repo (`owner/repo`) the **Problem melden** button opens a pre-filled issue in. Only change it for your own fork |
@@ -311,7 +312,7 @@ Behavior is controlled by environment variables (all optional — defaults shown
 | `BACKUP_RETENTION_DAYS` | `30` | How many daily backups to keep before the oldest are pruned |
 | `AUTO_APPLY_ENABLED` | `false` | Global switch for auto-apply — off means nothing is ever prepared or submitted |
 | `CREDENTIALS_KEY` | — | 64-hex-char key encrypting platform logins at rest (`npm run generate-credentials-key`) |
-| `APPLY_DRY_RUN` | `true` | Fill apply forms but never click the final submit (screenshot instead) |
+| `APPLY_DRY_RUN` | `true` | Fill apply forms but never click the final submit (screenshot instead). Only an explicit `false` / `0` / `off` / `no` switches it off — empty or misspelled values count as dry run |
 | `APPLY_DAILY_CAP` | `10` | Max submitted applications per client+platform+day (LinkedIn/Indeed hard-capped at 5) |
 | `APPLY_COOLDOWN_MINUTES` | `15` | Minimum minutes between two submissions on the same platform |
 | `APPLY_HEADFUL` | `false` | Show the apply browser window (for first logins with 2FA) |
@@ -323,8 +324,10 @@ Behavior is controlled by environment variables (all optional — defaults shown
 > **Per-client vs global.** `ANTHROPIC_API_KEY`, `TELEGRAM_BOT_TOKEN`, models and the auth/server
 > vars above are **global** (operator-wide). A client's **CV, sources, filters, prompts, Telegram
 > chat id, min-score and on/off toggles** are stored per client in the database and edited in the
-> GUI — not in `.env`. `TELEGRAM_CHAT_ID` in `.env` is only used by `npm run test-notify` and the
-> initial migration of the default client.
+> GUI — not in `.env`. The one exception is `TELEGRAM_CHAT_ID`: the chat id entered in the setup wizard or in
+> **Einstellungen** is also stored on the default client ("Privat"), and a default client without a
+> chat id of its own adopts the `.env` value on the next start or run — so a private install never
+> needs the Klienten tab. `TELEGRAM_NOTIFICATIONS=off` switches Telegram off for all clients.
 
 ### Pre-filters (`config/filters.json`)
 
@@ -425,6 +428,16 @@ Setup:
 3. Set `AUTO_APPLY_ENABLED=true`. Keep `APPLY_DRY_RUN=true` for the first runs — forms are filled and screenshotted (`data/apply-artifacts/`) but never submitted. A finished dry run is recorded on the application: it returns to *Bereit zur Freigabe* marked *„🧪 Probelauf erfolgreich am …“*, and the button (GUI and Telegram) reads *Erneut proben* while dry-run is on, *Bewerben* once `APPLY_DRY_RUN=false`. Each rehearsal and each real send needs its own approval.
 4. First login per platform may require 2FA — run once with `APPLY_HEADFUL=true` and complete it in the window; the session (`data/sessions/`) is then reused for weeks.
 
+The worker re-reads `AUTO_APPLY_ENABLED`, `APPLY_DRY_RUN`, the caps and `APPLY_HEADFUL` from `.env`
+on every tick (45 s), so a change in **Einstellungen** applies to the next application without
+restarting the scheduler. Under Docker these come from the compose environment instead (host
+`.env`) — set them there for both services, not in the Einstellungen tab.
+
+When a platform answers a login with a challenge (2FA, CAPTCHA, checkpoint, rejected login), the
+bot tells you once and **pauses that platform** for the client: its applications wait — others
+carry on — until *Login testen* in the GUI succeeds or new credentials are saved, and it tries
+again by itself after 6 hours at the latest. It never retries a challenged login every tick.
+
 **Telegram commands while an application is being prepared:**
 
 | Command | Effect |
@@ -499,7 +512,13 @@ what it does depends on whether a run is in flight:
   raised for politeness without making **Lauf stoppen** feel sluggish.
 
 The same mechanism sits behind the GUI's **Lauf stoppen** button, which sends the
-signal to the `--once` child it spawned.
+signal to the `--once` child it spawned (on Windows, which has no signals, the
+request goes over the child's IPC channel instead — same graceful wind-down).
+
+**One run at a time.** A run takes a lock in the database, so a run started in the
+GUI and the scheduler's hourly run never overlap — not even across the two Docker
+containers. The later trigger is skipped with a log line. A lock left behind by a
+killed process expires after 3 minutes.
 
 ### Multi-tenant / SaaS
 
@@ -763,7 +782,8 @@ The GUI keeps full, self-contained snapshots of the SQLite database (all clients
 run history) under `data/backups/` (gitignored). Manage them in **Einstellungen →
 Datensicherung**:
 
-- **Automatic daily** — one snapshot per day, created on the first run / GUI start of the day.
+- **Automatic daily** — one snapshot per day, created on the first run / GUI start of the day
+  (never while a run is in progress — it then follows on the next trigger).
   Controlled by `BACKUP_ENABLED` (default on) and pruned to the newest `BACKUP_RETENTION_DAYS`
   (default 30) dailies.
 - **Pre-import safety** — before every restore or database import, the current state is
@@ -771,7 +791,10 @@ Datensicherung**:
 - **Manual** — create a snapshot on demand, **download** any snapshot to keep it off-site, or
   **upload** a `.db` file to bring one in.
 - **Restore** — replace the live database with a chosen snapshot. It's validated as an intact
-  SQLite DB first, and the current state is auto-backed-up beforehand.
+  SQLite DB first, and the current state is auto-backed-up beforehand. Refused while a run is
+  active (GUI or scheduler). Auto-apply applications come back needing a **fresh approval**:
+  a restored *approved* one returns to *Bereit zur Freigabe*, and one caught mid-send is marked
+  failed with a note to check the platform — a restore never re-sends an application.
 
 Snapshots are stored read-only and named by type — `jobs-daily-…`, `jobs-manual-…`,
 `jobs-preimport-…`, `jobs-upload-…` — and retention only ever prunes old *daily* snapshots.
@@ -876,8 +899,8 @@ npm run cover-letter -- abc123def456 > anschreiben.txt
 1. **Scraper** visits each URL in `config/jobs.json` with a headless Chromium browser. It handles three pagination strategies automatically: href-based page links, "Load more" buttons, and next-button SPAs. For React/SPA sites (Bosch, Zeiss, SAP SuccessFactors, etc.) it intercepts XHR/fetch responses and extracts jobs directly from the API. When a posting reaches it twice under different URLs — the page links its own detail page, the intercepted API the ATS apply link (Rolls-Royce: Workday) — the shared posting ID in both URLs (e.g. `JR6162978`) identifies it as one job (`src/job-identity.js`), so it is fetched and scored once. A bot-protection page on the first load (Akamai *„Access Denied“*, a Cloudflare challenge, HTTP 401/403/429 with no jobs on it) is reported as **blockiert** with the reason instead of *0 Stellen* — and never bypassed. When no selector matches anything on the first page, the scraper looks for links titled like postings (*„… (m/w/d)“*); two of them with the same URL shape (`/stuttgart/<slug>-261113-279979`) become the source's job-URL pattern for that run (`src/job-url-pattern.js`) — the automatic stand-in for a missing `jobUrlPattern`. Links whose whole text is navigation or page chrome — *„Gehe zu Seite 2“*, *„Impressum“*, *„Stellenanzeige merken“*, *„Arbeiten bei …“*, or just the company name — are dropped right there (`src/link-filter.js`), so they never cost a detail-page fetch or a Claude call; the log lists what was dropped per source. Titles are cleaned on the way in (`src/title-cleanup.js`): a leading date (*„30. September 2026Betreuer …“*), a *Neu* badge, a trailing *„Location … Posted on …“* and labelled metadata (*„Einsatzorte: … Unternehmen: …“*) are removed, and a location found there fills the job's location field. A heading inside a job link is preferred over the whole card text. Only patterns that can't be part of a real title are stripped; titles already in the database stay as they are.
 2. **Deduplication** — jobs are hashed by URL and skipped if already in the database; a new posting reachable from two configured sources is processed once (a job-board copy first, then the source listed first). Indeed's search snippet stands in as the description only when the detail page fails or comes back too short. A title blocklist (internship, Ausbildung, sales, etc.) filters irrelevant postings before they reach Claude.
 3. **Analyzer** sends each new job to Claude with your profile and receives a relevance score (1–10), reasons, concerns, and a one-sentence summary.
-4. **Notifier** sends a formatted Telegram message for every relevant job, including the job ID for application tracking.
-5. **Expiry detection** — jobs that were notified but haven't appeared in any scrape for 72 hours trigger an expiry notification.
+4. **Notifier** sends a formatted Telegram message for every relevant job, including the job ID for application tracking. Relevant jobs that were scored earlier but never announced (Telegram was off, the run was stopped) are announced from the stored score and summary — no second Claude call — as long as the posting was still seen within the expiry window, at most 40 alerts per run.
+5. **Expiry detection** — jobs that were notified but haven't appeared in any scrape for 72 hours trigger an expiry notification. A source that found **0 jobs** in the run (flagged in the Run tab) is left out: its jobs keep their state until the source lists postings again, so a redesigned career page can't report a whole company's jobs as gone.
 6. **Exporter** regenerates `data/relevant_jobs.xlsx` after each run with all relevant jobs, application status, and score-based color coding.
 7. **Logging** — each run writes a timestamped log file to `logs/` and prints the elapsed time.
 

@@ -276,6 +276,20 @@ function createSchema(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_documents_job ON documents (client_id, job_id, kind, created_at);
   `);
+
+  // ── Run lock ─────────────────────────────────────────────────────────────────
+  // At most one row: which process is running the pipeline right now. The GUI's
+  // `index.js --once` child and the scheduler are separate processes (separate
+  // containers under Docker, so a PID file can't tell them apart) — the DB is
+  // what they share. Not in DATA_TABLES: a restore must never copy it.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS run_lock (
+      id           INTEGER PRIMARY KEY CHECK (id = 1),
+      owner        TEXT NOT NULL,
+      started_at   TEXT NOT NULL,
+      heartbeat_at TEXT NOT NULL
+    );
+  `);
 }
 
 // Idempotent migrations for DBs created before multi-tenancy. The jobs table is
@@ -1225,6 +1239,42 @@ export function deleteDocument(clientId, id) {
   return db.prepare('DELETE FROM documents WHERE client_id = ? AND id = ?').run(clientId, id).changes === 1;
 }
 
+// ── Run lock (one pipeline run at a time, across processes) ─────────────────
+
+// A holder that stopped updating its heartbeat for this long is taken to be
+// dead (killed, crashed, container removed) and may be replaced.
+export const RUN_LOCK_STALE_MS = 3 * 60 * 1000;
+
+// Try to become the one process running the pipeline. Returns true when this
+// owner holds the lock now. `now` is injectable for tests.
+export function acquireRunLock(owner, now = Date.now()) {
+  const iso = new Date(now).toISOString();
+  const cutoff = new Date(now - RUN_LOCK_STALE_MS).toISOString();
+  const res = db.prepare(`
+    INSERT INTO run_lock (id, owner, started_at, heartbeat_at) VALUES (1, @owner, @iso, @iso)
+    ON CONFLICT (id) DO UPDATE SET owner = @owner, started_at = @iso, heartbeat_at = @iso
+      WHERE run_lock.heartbeat_at < @cutoff OR run_lock.owner = @owner
+  `).run({ owner, iso, cutoff });
+  return res.changes === 1;
+}
+
+export function touchRunLock(owner, now = Date.now()) {
+  db.prepare('UPDATE run_lock SET heartbeat_at = ? WHERE id = 1 AND owner = ?')
+    .run(new Date(now).toISOString(), owner);
+}
+
+export function releaseRunLock(owner) {
+  db.prepare('DELETE FROM run_lock WHERE id = 1 AND owner = ?').run(owner);
+}
+
+// The live lock ({ owner, started_at, heartbeat_at }) or null when no run is
+// active (no row, or a stale one).
+export function getRunLock(now = Date.now()) {
+  const row = db.prepare('SELECT owner, started_at, heartbeat_at FROM run_lock WHERE id = 1').get();
+  if (!row) return null;
+  return row.heartbeat_at < new Date(now - RUN_LOCK_STALE_MS).toISOString() ? null : row;
+}
+
 // ── Backup & restore ─────────────────────────────────────────────────────────
 
 // Remove a SQLite DB file together with any WAL/SHM/journal sidecars. Used to tidy
@@ -1290,6 +1340,28 @@ export function validateBackup(srcPath) {
   }
 }
 
+// After a restore the application rows are as old as the backup: one that was
+// `approved` back then may have been sent since, and the worker would send it
+// again on its next tick. So nothing restored may be on its way out — an
+// approval has to be given anew, and a row caught mid-flight is handled like a
+// process death (see reapStrandedApplications in apply-worker.js).
+export function resetInFlightApplications() {
+  const now = new Date().toISOString();
+  const note = 'Aus einer Sicherung wiederhergestellt — bitte auf der Plattform prüfen, ob die Bewerbung schon gesendet wurde.';
+  return db.transaction(() => {
+    const approved = db.prepare(`
+      UPDATE applications SET state = 'ready_for_review', approved_at = NULL, updated_at = ? WHERE state = 'approved'
+    `).run(now).changes;
+    const submitting = db.prepare(`
+      UPDATE applications SET state = 'failed', attempts = 3, error = ?, updated_at = ? WHERE state = 'submitting'
+    `).run(note, now).changes;
+    const preparing = db.prepare(`
+      UPDATE applications SET state = 'queued', updated_at = ? WHERE state = 'preparing'
+    `).run(now).changes;
+    return { approved, submitting, preparing };
+  })();
+}
+
 // Replace ALL data in the live DB with the contents of a backup file, atomically.
 // Steps: validate → upgrade a throwaway copy of the backup to the current schema
 // (so an older backup's columns line up) → ATTACH it → wipe+refill every table in
@@ -1338,6 +1410,7 @@ export function restoreFromBackup(srcPath) {
         }
       });
       swap();
+      resetInFlightApplications();
     } finally {
       db.exec('DETACH DATABASE restore');
     }

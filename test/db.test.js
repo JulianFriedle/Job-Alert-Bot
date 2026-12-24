@@ -53,6 +53,9 @@ test('isApplyDryRun: on whenever unset, off only when explicitly false', async (
   assert.equal(isApplyDryRun({}), true);
   assert.equal(isApplyDryRun({ APPLY_DRY_RUN: 'true' }), true);
   assert.equal(isApplyDryRun({ APPLY_DRY_RUN: 'false' }), false);
+  for (const off of ['0', 'off', 'no', ' FALSE ']) assert.equal(isApplyDryRun({ APPLY_DRY_RUN: off }), false, off);
+  // Empty (`APPLY_DRY_RUN=`) or unreadable must never mean "send for real".
+  for (const odd of ['', '  ', 'ture', 'ja', 'nein', 'yes', '1']) assert.equal(isApplyDryRun({ APPLY_DRY_RUN: odd }), true, JSON.stringify(odd));
 });
 
 test('createApplication is idempotent per (client, job)', () => {

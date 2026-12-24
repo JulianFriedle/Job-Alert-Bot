@@ -10,7 +10,7 @@
 import { readFileSync } from 'fs';
 import path from 'path';
 
-import { getClient, DEFAULT_CLIENT_ID } from './database.js';
+import { getClient, updateClient, DEFAULT_CLIENT_ID } from './database.js';
 import { mergePrompts } from './prompts.js';
 import { CONFIG_DIR } from './paths.js';
 
@@ -108,4 +108,36 @@ export function getClientConfig(clientOrId) {
     prompts:  getPrompts(client),
     minRelevanceScore: getMinRelevanceScore(client),
   };
+}
+
+// ── Telegram chat id: .env → default client ──────────────────────────────────
+// The pipeline and the interactive bot read a client's chat id from the
+// database. The setup wizard and the Einstellungen tab, however, store the one
+// a private user types in as TELEGRAM_CHAT_ID in the .env — and the only form
+// for the per-client value sits in the Klienten tab, which is hidden unless
+// multi-client mode is on. So the default client takes the .env value over
+// whenever it has none of its own; a chat id set per client always wins.
+// Returns true when a value was adopted.
+export function adoptEnvTelegramChat(env = process.env) {
+  const chatId = String(env.TELEGRAM_CHAT_ID ?? '').trim();
+  if (!chatId) return false;
+  const client = getClient(DEFAULT_CLIENT_ID);
+  if (!client || String(client.telegram_chat_id ?? '').trim()) return false;
+  updateClient(DEFAULT_CLIENT_ID, { telegram_chat_id: chatId });
+  return true;
+}
+
+// Written from the wizard / settings form: the value the private user just
+// saved replaces the default client's, and the on/off switch follows too.
+// `updates` is { KEY: value } as stored in the .env ('' = unset).
+export function syncDefaultClientTelegram(updates = {}) {
+  const patch = {};
+  const has = (k) => Object.prototype.hasOwnProperty.call(updates, k);
+  const chatId = has('TELEGRAM_CHAT_ID') ? String(updates.TELEGRAM_CHAT_ID ?? '').trim() : '';
+  if (chatId) patch.telegram_chat_id = chatId;
+  for (const [key, column] of [['TELEGRAM_NOTIFICATIONS', 'telegram_notifications'], ['EXPIRY_NOTIFICATIONS', 'expiry_notifications']]) {
+    if (has(key)) patch[column] = String(updates[key] ?? '').trim().toLowerCase() === 'off' ? 'off' : 'on';
+  }
+  if (Object.keys(patch).length) updateClient(DEFAULT_CLIENT_ID, patch);
+  return patch;
 }

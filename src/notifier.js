@@ -37,6 +37,8 @@ function getBot() {
 // sending — relevant jobs are still saved and visible in the web GUI.
 export function isTelegramEnabled(client) {
   if (!process.env.TELEGRAM_BOT_TOKEN) return false;
+  // Operator-wide switch (Einstellungen / .env), on top of the per-client one.
+  if (String(process.env.TELEGRAM_NOTIFICATIONS || '').trim().toLowerCase() === 'off') return false;
   if (!client) return false;
   if (String(client.telegram_notifications || '').trim().toLowerCase() === 'off') return false;
   return Boolean(client.telegram_chat_id);

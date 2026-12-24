@@ -29,6 +29,12 @@ services:
       # Auto-apply: the GUI encrypts credentials on save — the key must match
       # the scheduler's so both read/write the same rows.
       CREDENTIALS_KEY: "${CREDENTIALS_KEY}"
+      # Same values as the scheduler below, so the GUI's "Probelauf"/"Bewerben"
+      # labels say what the worker will really do. Under Docker these two are
+      # set HERE (host .env), not in the Einstellungen tab: the GUI's settings
+      # file lives inside its own container and never reaches the scheduler.
+      AUTO_APPLY_ENABLED: "${AUTO_APPLY_ENABLED:-false}"
+      APPLY_DRY_RUN: "${APPLY_DRY_RUN:-true}"
     volumes:
       - ./data:/app/data
 

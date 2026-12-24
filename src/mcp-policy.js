@@ -22,7 +22,7 @@ export const PROTECTED_SETTINGS_KEYS = [
   'AUTO_APPLY_ENABLED', 'APPLY_DRY_RUN', 'APPLY_DAILY_CAP', 'APPLY_COOLDOWN_MINUTES', 'APPLY_HEADFUL',
   'CREDENTIALS_KEY',
   'AUTH_ENABLED', 'OPERATOR_USER', 'OPERATOR_PASSWORD_HASH', 'SESSION_SECRET',
-  'GUI_PORT',
+  'GUI_PORT', 'GUI_ALLOWED_HOSTS',
   // Where the job alerts go: a changed chat id sends the user's jobs to a stranger.
   'TELEGRAM_CHAT_ID',
   // Backups are off limits (FORBIDDEN_ROUTES); so is pruning them via retention.

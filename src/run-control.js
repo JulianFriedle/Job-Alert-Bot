@@ -79,17 +79,31 @@ export function installAbortSignals() {
   if (signalsInstalled) return;
   signalsInstalled = true;
   for (const signal of ['SIGTERM', 'SIGINT']) {
-    process.on(signal, () => {
-      if (!runActive) process.exit(signal === 'SIGINT' ? 130 : 143);
-      if (aborted) {
-        log(`${signal} erneut — sofortiger Abbruch.`);
-        process.exit(130);
-      }
-      exitAfterRun = true;
-      log(`${signal} — Lauf wird abgebrochen, laufende Schritte werden sauber beendet…`);
-      requestAbort();
-    });
+    process.on(signal, () => requestStop(signal, signal === 'SIGINT' ? 130 : 143));
   }
+  // Windows has no signals: there `child.kill('SIGTERM')` ends the process on
+  // the spot and the handler above never runs. The GUI therefore asks its run
+  // over the IPC channel instead (see stopRun in server.js) — present only when
+  // the parent opened one.
+  if (typeof process.send === 'function') {
+    process.on('message', (msg) => {
+      if (msg && msg.type === 'abort') requestStop('Stopp-Anforderung', 130);
+    });
+    // Listening must not keep a finished run alive.
+    process.channel?.unref?.();
+  }
+}
+
+// One stop request, whatever carried it (signal or IPC message).
+function requestStop(label, idleExitCode) {
+  if (!runActive) process.exit(idleExitCode);
+  if (aborted) {
+    log(`${label} erneut — sofortiger Abbruch.`);
+    process.exit(130);
+  }
+  exitAfterRun = true;
+  log(`${label} — Lauf wird abgebrochen, laufende Schritte werden sauber beendet…`);
+  requestAbort();
 }
 
 // Test-only: drop the flag, listeners and run state between cases.

@@ -32,10 +32,12 @@ export function isTruthy(v) {
   return ['true', '1', 'on', 'yes'].includes(String(v || '').trim().toLowerCase());
 }
 
-// APPLY_DRY_RUN is ON whenever unset: forms are filled, never submitted.
+// APPLY_DRY_RUN is ON unless it is explicitly switched off: forms are filled,
+// never submitted. Unset, empty (`APPLY_DRY_RUN=`) and anything unreadable
+// ("ture", "ja") all mean dry run — a typo must never send an application.
 // The one definition the worker, the GUI and Telegram all read.
 export function isApplyDryRun(env = process.env) {
-  return env.APPLY_DRY_RUN == null ? true : isTruthy(env.APPLY_DRY_RUN);
+  return !['false', '0', 'off', 'no'].includes(String(env.APPLY_DRY_RUN ?? '').trim().toLowerCase());
 }
 
 // Context with a plausible desktop fingerprint. `storageState` (path or object)

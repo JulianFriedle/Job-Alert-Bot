@@ -10,11 +10,12 @@ import {
   getJobsToExpire, markExpired, saveRunSnapshot, getEnabledClients, getClient,
   checkpointWal, getJobById, createApplication, recordDescriptionAttempt, findJobIdsBySourceTitle,
   getJobsWithSummary, reopenForAnalysis,
+  acquireRunLock, touchRunLock, releaseRunLock, getRunLock,
 } from './database.js';
 import { analyzeJob } from './analyzer.js';
 import { notifyBatch, notifyExpired, isTelegramEnabled } from './notifier.js';
 import { exportToExcel } from './exporter.js';
-import { getClientConfig } from './client-config.js';
+import { getClientConfig, adoptEnvTelegramChat } from './client-config.js';
 import { maybeRunDailyBackup } from './backup.js';
 import { startApplyWorker } from './apply-worker.js';
 import { startTelegramBot } from './telegram-bot.js';
@@ -29,7 +30,8 @@ import {
 
 
 // Tunable knobs (env override; defaults preserve original behavior)
-const CRON_SCHEDULE          = process.env.CRON_SCHEDULE || '0 * * * *';
+const DEFAULT_CRON_SCHEDULE  = '0 * * * *';
+const CRON_SCHEDULE          = process.env.CRON_SCHEDULE || DEFAULT_CRON_SCHEDULE;
 const EXPIRY_THRESHOLD_HOURS = Number(process.env.EXPIRY_THRESHOLD_HOURS) || 72;
 // Telegram pings for jobs that are no longer listed. Default on; can be switched
 // off per client. (Global env kept as an operator-wide kill switch.)
@@ -198,6 +200,30 @@ export {
   normalizeTitle, createTitleFilter, createLocationFilter,
   NOT_ALLOWED_SUMMARY, WRONG_LOCATION_SUMMARY, MAX_REOPEN_PER_RUN,
 } from './filters.js';
+
+// ── Notifications for jobs scored in an earlier run ──────────────────────────
+// At most this many alerts per run: switching Telegram on with a long list of
+// relevant jobs must not flood the chat. The rest follows in the next runs.
+export const MAX_NOTIFY_PER_RUN = 40;
+
+// Which relevant, not yet announced jobs get an alert now. Jobs scored in this
+// run (`freshIds`) always qualify and go first; older ones only while the
+// posting was still seen on its source at or after `seenSince` — nobody wants
+// a "new job" message for a posting that is long gone.
+export function pickJobsToNotify(jobs, freshIds, seenSince, max = MAX_NOTIFY_PER_RUN) {
+  const fresh = jobs.filter(j => freshIds.has(j.id));
+  const backlog = jobs
+    .filter(j => !freshIds.has(j.id) && j.last_seen_at && j.last_seen_at >= seenSince)
+    .sort((a, b) => String(b.last_seen_at).localeCompare(String(a.last_seen_at)));
+  const picked = [...fresh, ...backlog].slice(0, Math.max(0, max));
+  return { picked, waiting: fresh.length + backlog.length - picked.length };
+}
+
+// The alert for a job whose analysis is no longer in memory, from what that
+// analysis stored. Reasons and concerns are not kept — the summary is.
+export function storedAnalysis(job) {
+  return { relevant: true, score: job.score ?? null, summary: job.summary || '', reasons: [], concerns: [] };
+}
 
 // Run the full scrape→analyze→notify→export pipeline for ONE client.
 async function runClientPipeline(client) {
@@ -475,19 +501,20 @@ async function runClientPipeline(client) {
 
   // 8. Send notifications — use cached analysis, only re-call Claude if truly missing.
   tick('notifications');
-  const toNotify = getRelevantUnnotifiedJobs(clientId);
+  const { picked: toNotify, waiting: notifyLater } =
+    pickJobsToNotify(getRelevantUnnotifiedJobs(clientId), new Set(analysisCache.keys()), seenSince);
 
   if (!isTelegramEnabled(client)) {
     if (toNotify.length > 0)
       log(`Telegram nicht aktiv für "${client.name}" — ${toNotify.length} relevante(r) Job(s) nur in der GUI sichtbar.`);
   } else {
     log(`Sending notifications for ${toNotify.length} job(s)...`);
+    if (notifyLater > 0) log(`${notifyLater} weitere relevante Stelle(n) werden in den nächsten Läufen gemeldet (höchstens ${MAX_NOTIFY_PER_RUN} pro Lauf).`);
     if (toNotify.length > 0) {
-      const pairs = [];
-      for (const job of toNotify) {
-        const analysis = analysisCache.get(job.id) ?? await analyzeJob(job, cfg).catch(() => null);
-        if (analysis) pairs.push({ job, analysis });
-      }
+      // A job scored in an earlier run (Telegram was off, the run was stopped,
+      // a send failed) is announced from what that analysis stored — asking
+      // Claude again would bill the whole backlog a second time.
+      const pairs = toNotify.map(job => ({ job, analysis: analysisCache.get(job.id) ?? storedAnalysis(job) }));
 
       const sentJobs = await notifyBatch(pairs, client);
 
@@ -509,18 +536,22 @@ async function runClientPipeline(client) {
   if (client.auto_apply === 'queue' && isTruthy(process.env.AUTO_APPLY_ENABLED)) {
     const MAX_ENQUEUE_PER_RUN = 15;
     let enqueued = 0;
-    for (const job of jobsToProcess) {
+    // Every job this run scored as relevant — not only the ones it also found:
+    // a job saved by a stopped run, held back for its description or reopened
+    // by a loosened filter is scored a run later and belongs in the queue too.
+    for (const [jobId, analysis] of analysisCache) {
       if (enqueued >= MAX_ENQUEUE_PER_RUN) break;
-      if (!job.platform) continue;
-      if (job.easyApply === 0) continue; // known external-apply
-      const row = getJobById(clientId, job.id);
-      if (!row || !row.relevant) continue;
+      if (!analysis.relevant) continue;
+      const row = getJobById(clientId, jobId);
+      if (!row || !row.relevant || !row.platform) continue;
+      if (row.easy_apply === 0) continue; // known external-apply
       if ((row.score ?? 0) < cfg.minRelevanceScore) continue;
       try {
-        createApplication(clientId, job.id, job.platform);
+        // INSERT OR IGNORE: a job that already has an application keeps it.
+        createApplication(clientId, jobId, row.platform);
         enqueued++;
       } catch (err) {
-        log(`ERROR enqueuing application for "${job.title}": ${err.message}`);
+        log(`ERROR enqueuing application for "${row.title}": ${err.message}`);
       }
     }
     if (enqueued > 0) log(`Auto-Apply: ${enqueued} Bewerbung(en) in die Warteschlange gestellt.`);
@@ -536,7 +567,28 @@ async function runClientPipeline(client) {
     && isTelegramEnabled(client)
     && EXPIRY_NOTIFICATIONS_GLOBAL
     && String(client.expiry_notifications || 'on').trim().toLowerCase() !== 'off';
-  const expiredJobs = expiryOn ? getJobsToExpire(clientId, EXPIRY_THRESHOLD_HOURS) : [];
+  // The reason per source that looks broken this run (also printed and stored
+  // with the snapshot below).
+  const problems = sources.map(source => ({
+    source: source.name,
+    problem: classifySourceProblem({
+      found: sourceStats[source.name]?.total || 0,
+      blocked: scrapeStats[source.name]?.blocked,
+      error: scrapeStats[source.name]?.error,
+      challenge: scrapeStats[source.name]?.challenge,
+    }),
+    error: scrapeStats[source.name]?.error ?? null,
+  })).filter(p => p.problem);
+  // A source that came back with nothing says nothing about its postings: a
+  // redesigned page finds zero jobs without any error, and after the threshold
+  // every job of that company would be reported as gone. Its jobs wait until
+  // the source lists something again (the Run tab shows it as a problem).
+  const silentSources = new Set(problems.map(p => p.source));
+  const dueToExpire = expiryOn ? getJobsToExpire(clientId, EXPIRY_THRESHOLD_HOURS) : [];
+  const expiredJobs = dueToExpire.filter(job => !silentSources.has(job.source));
+  if (dueToExpire.length > expiredJobs.length) {
+    log(`Ablauf-Prüfung: ${dueToExpire.length - expiredJobs.length} Stelle(n) von Quellen ohne Ergebnis in diesem Lauf bleiben unverändert.`);
+  }
   let expiredCount = 0;
   if (expiredJobs.length > 0) {
     log(`${expiredJobs.length} job(s) no longer listed — sending expiry notifications...`);
@@ -553,16 +605,6 @@ async function runClientPipeline(client) {
 
   // 10. Print overview + persist a snapshot for the GUI stats page
   const relevantBySource = getRelevantCountBySource(clientId);
-  const problems = sources.map(source => ({
-    source: source.name,
-    problem: classifySourceProblem({
-      found: sourceStats[source.name]?.total || 0,
-      blocked: scrapeStats[source.name]?.blocked,
-      error: scrapeStats[source.name]?.error,
-      challenge: scrapeStats[source.name]?.challenge,
-    }),
-    error: scrapeStats[source.name]?.error ?? null,
-  })).filter(p => p.problem);
   printOverview(client.name, sources, sourceStats, relevantBySource, expiredCount, thin, problems);
 
   try {
@@ -598,6 +640,7 @@ async function runClientPipeline(client) {
 // Orchestrate a run across all enabled clients (or a single client when given).
 // Sets up one shared log file + console redirect so the GUI "Lauf" tab sees it all.
 let runInProgress = false;
+const RUN_LOCK_HEARTBEAT_MS = 30_000;
 
 export async function runAll({ onlyClientId } = {}) {
   // Overlap guard: a cron tick during a still-running pass would double-notify,
@@ -606,7 +649,19 @@ export async function runAll({ onlyClientId } = {}) {
     console.log(`[${new Date().toISOString()}] [scheduler] Lauf läuft bereits — dieser Trigger wird übersprungen.`);
     return;
   }
+  // The same guard across processes: the GUI starts its runs as a child process
+  // while the scheduler runs on its own. Two passes at once would score the same
+  // unanalyzed jobs twice and announce every hit twice.
+  const lockOwner = `${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+  if (!acquireRunLock(lockOwner)) {
+    console.log(`[${new Date().toISOString()}] [scheduler] Ein anderer Prozess führt gerade einen Lauf aus — dieser Trigger wird übersprungen.`);
+    return;
+  }
   runInProgress = true;
+  const heartbeat = setInterval(() => {
+    try { touchRunLock(lockOwner); } catch { /* a busy DB — the next beat catches up */ }
+  }, RUN_LOCK_HEARTBEAT_MS);
+  heartbeat.unref?.();
   const startTime = Date.now();
   const logsDir = LOGS_DIR;
   mkdirSync(logsDir, { recursive: true });
@@ -627,6 +682,8 @@ export async function runAll({ onlyClientId } = {}) {
   // idle scheduler keeps exiting instantly between runs.
   beginRun();
   try {
+    // Installs set up before the chat id was stored per client.
+    try { adoptEnvTelegramChat(); } catch (err) { log(`Telegram-Chat-ID nicht übernommen: ${err.message}`); }
     let clients = onlyClientId ? [getClient(onlyClientId)].filter(Boolean) : getEnabledClients();
     if (onlyClientId && !clients.length) {
       log(`Klient "${onlyClientId}" nicht gefunden.`);
@@ -656,6 +713,8 @@ export async function runAll({ onlyClientId } = {}) {
     checkpointWal();
     console.log = _origLog;
     await new Promise(resolve => logStream.end(resolve));
+    clearInterval(heartbeat);
+    try { releaseRunLock(lockOwner); } catch { /* goes stale by itself */ }
     runInProgress = false;
     endRun();
   }
@@ -667,7 +726,14 @@ export async function runAll({ onlyClientId } = {}) {
 // unchanged day after day.) The backup is idempotent + cross-process locked, so this
 // is a no-op once today's backup already exists.
 async function backupThenRun(label) {
-  await maybeRunDailyBackup().catch(err => log(`Daily backup check failed: ${err.message}`));
+  // …and never while a run is still going — an hourly tick during a long run
+  // (or a run started from the GUI) would otherwise snapshot it half-way. The
+  // next tick after the run takes today's backup.
+  if (runInProgress || getRunLock()) {
+    log('Lauf noch aktiv — tägliche Sicherung auf den nächsten Trigger verschoben.');
+  } else {
+    await maybeRunDailyBackup().catch(err => log(`Daily backup check failed: ${err.message}`));
+  }
   await runAll().catch(err => log(`Unhandled error in ${label} run: ${err.message}`));
   // A signal-triggered abort means the operator (or Docker/systemd) asked this
   // process to stop. The run has saved its work by now, so honour that instead of
@@ -678,8 +744,18 @@ async function backupThenRun(label) {
   }
 }
 
+// An expression node-cron rejects makes cron.schedule() throw, which used to
+// take the whole scheduler down (and with it the Telegram bot and the apply
+// worker). Fall back to the default and say so instead.
+export function effectiveCronSchedule(expr = CRON_SCHEDULE) {
+  if (cron.validate(expr)) return expr;
+  log(`FEHLER: Zeitplan "${expr}" ist kein gültiger Cron-Ausdruck — es gilt der Standard "${DEFAULT_CRON_SCHEDULE}". Bitte unter Einstellungen → Server korrigieren.`);
+  return DEFAULT_CRON_SCHEDULE;
+}
+
 export function startScheduler() {
-  log(`Scheduler starting — schedule: ${CRON_SCHEDULE}`);
+  const schedule = effectiveCronSchedule();
+  log(`Scheduler starting — schedule: ${schedule}`);
   // Interactive Telegram bot (Q&A, Freigabe-Buttons, Status per Reaktion) and
   // the auto-apply worker live in THIS process only — exactly one Telegram
   // poller per token, and exactly one process touching Playwright sessions.
@@ -688,7 +764,7 @@ export function startScheduler() {
   // The scheduler is long-lived, so it also ensures today's backup exists (idempotent
   // + cross-process lock → never a duplicate of the GUI's), then runs.
   backupThenRun('initial');
-  cron.schedule(CRON_SCHEDULE, () => {
+  cron.schedule(schedule, () => {
     log('Cron triggered');
     backupThenRun('scheduled');
   });

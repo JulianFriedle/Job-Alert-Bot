@@ -2,7 +2,8 @@ import './env.js';
 import http from 'http';
 import { readFile, writeFile, stat } from 'fs/promises';
 import { createReadStream, createWriteStream, readFileSync, existsSync, mkdirSync, rmSync, renameSync } from 'fs';
-import { spawn } from 'child_process';
+import { spawn, execFile } from 'child_process';
+import cron from 'node-cron';
 import crypto from 'crypto';
 import path from 'path';
 
@@ -19,7 +20,7 @@ import {
   createBackup, listBackups, resolveBackupPath, ingestUpload,
   maybeRunDailyBackup, isDailyEnabled, retentionDays, BACKUP_DIR,
 } from './backup.js';
-import { restoreFromBackup, getRecentJobsForFilterPreview } from './database.js';
+import { restoreFromBackup, getRecentJobsForFilterPreview, getRunLock } from './database.js';
 import { generateCoverLetter } from './cover-letter.js';
 import { versionOf, isStale, CONFLICT_ERROR } from './config-version.js';
 import { previewFilters } from './filters.js';
@@ -34,8 +35,11 @@ import {
   secretFieldsInStepBody, redactSetupSecrets,
 } from './mcp-policy.js';
 import { mcpLaunchCommand } from './mcp-tools.js';
+import { isCrossSiteWrite, isAllowedHost, hostOf } from './request-guard.js';
 import { DEFAULT_PROMPTS, PROMPT_FIELDS, minimizePromptOverrides } from './prompts.js';
-import { getProfile, getSources, getFilters, getPrompts } from './client-config.js';
+import {
+  getProfile, getSources, getFilters, getPrompts, adoptEnvTelegramChat, syncDefaultClientTelegram,
+} from './client-config.js';
 import { PLATFORM_TYPES } from './scrapers/index.js';
 import { buildSourceReport, buildIssueUrl, issueRepo } from './source-report.js';
 import {
@@ -155,6 +159,21 @@ function parseCookies(req) {
   return out;
 }
 
+// ── Requests from other websites ─────────────────────────────────────────────
+// Without a login (the default) the browser is the only thing between any web
+// page the user has open and this API: a page could simply POST to
+// http://localhost:3000/api/run and start a paid run. Two checks close that:
+//
+// 1. A state-changing request must come from this GUI's own pages. Browsers
+//    say where a request comes from (Sec-Fetch-Site, Origin) and a page cannot
+//    forge either. Requests without both — curl, the MCP server, the desktop
+//    shell — are not browsers and pass.
+// 2. Without a login, the Host header must be a name this install can really
+//    have. That stops DNS rebinding, where a foreign domain is pointed at
+//    127.0.0.1 and thereby becomes "same origin". With AUTH_ENABLED the session
+//    cookie does that job: it is bound to the real host name.
+// Both checks are pure and live in request-guard.js.
+
 // The MCP server (src/mcp-server.js) authenticates with a static bearer token
 // (MCP_API_TOKEN) instead of a login cookie. Read at request time so a token
 // saved in Einstellungen applies immediately.
@@ -235,6 +254,8 @@ const SETTINGS_SCHEMA = [
     help: 'node-cron Ausdruck. Standard: stündlich zur vollen Stunde' },
   { key: 'GUI_PORT', group: 'Server', label: 'GUI-Port', type: 'int', default: '3000', min: 1, max: 65535,
     help: 'Port der Weboberfläche (Neustart der GUI nötig)' },
+  { key: 'GUI_ALLOWED_HOSTS', group: 'Server', label: 'Erlaubte Hostnamen', type: 'text',
+    help: 'Nur nötig, wenn die GUI ohne Login über einen eigenen Domainnamen aufgerufen wird (z. B. jobs.example.com): kommagetrennte Liste der Namen. localhost, IP-Adressen, Namen ohne Punkt und .local/.lan/.internal sind immer erlaubt. Schützt davor, dass fremde Webseiten die GUI ansprechen.' },
   { key: 'ISSUE_REPO', group: 'Server', label: 'GitHub-Repo für Problemmeldungen', type: 'text', default: 'JulianFriedle/Job-Alert-Bot',
     help: 'Ziel der Schaltfläche „Problem melden“ bei fehlerhaften Quellen im Lauf-Tab (Format: owner/repo). Nur bei einem eigenen Fork ändern.' },
 
@@ -390,6 +411,8 @@ function startRun(clientId) {
     env: process.env,
     detached: true,
     windowsHide: true,
+    // The IPC channel carries the stop request on Windows (see stopRun).
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
   run.child = child;
 
@@ -431,12 +454,29 @@ function clearRunProcess() {
 function signalRun(signal) {
   const child = run.child;
   if (!child || child.exitCode !== null || child.signalCode !== null) return false;
+  // Windows has no process groups to signal: take the tree down with taskkill,
+  // or Playwright's chromium children would be left behind.
+  if (process.platform === 'win32') {
+    execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], () => {});
+    return true;
+  }
   try {
     process.kill(-child.pid, signal);
     return true;
   } catch {
     try { return child.kill(signal); } catch { return false; }
   }
+}
+
+// Ask the run to wind down. POSIX: SIGTERM, which the child handles. Windows
+// has no signals — child.kill('SIGTERM') would end the process on the spot,
+// skipping the save and the WAL checkpoint — so the request goes over the IPC
+// channel instead (run-control.js listens for it).
+function requestRunStop(child) {
+  if (process.platform === 'win32' && child.connected) {
+    try { child.send({ type: 'abort' }); return; } catch { /* channel gone — fall through */ }
+  }
+  try { child.kill('SIGTERM'); } catch { /* already gone */ }
 }
 
 // Ask a running pipeline to stop. SIGTERM first: the child flips its abort flag
@@ -453,7 +493,7 @@ function stopRun() {
 
   // SIGTERM only the child itself: it has a handler that winds the pipeline down
   // gracefully, and its chromium children exit with their browser.close().
-  try { run.child.kill('SIGTERM'); } catch { /* already gone */ }
+  requestRunStop(run.child);
 
   run.killTimer = setTimeout(() => {
     if (!run.active || !run.child) return;
@@ -639,6 +679,16 @@ const server = http.createServer(async (req, res) => {
   try {
     // ---- API ----
     if (pathname.startsWith('/api/')) {
+
+      // ---- Only this GUI's own pages may talk to the API (see above) ----
+      if (!AUTH_ENABLED && !isAllowedHost(req.headers.host)) {
+        log(`Anfrage abgelehnt – unbekannter Hostname "${req.headers.host}" (GUI_ALLOWED_HOSTS).`);
+        return sendJson(res, 403, { error: `Hostname "${hostOf(req.headers.host)}" ist nicht freigegeben. Unter Einstellungen → Server → „Erlaubte Hostnamen“ (GUI_ALLOWED_HOSTS) eintragen.` });
+      }
+      if (isCrossSiteWrite(method, req.headers)) {
+        log(`Anfrage abgelehnt – ${method} ${pathname} kam von einer anderen Website (${req.headers.origin || 'unbekannt'}).`);
+        return sendJson(res, 403, { error: 'Anfrage von einer anderen Website abgelehnt.' });
+      }
 
       // ---- Auth (always reachable) ----
       // GET /api/auth/status — lets the SPA decide whether to show the login screen
@@ -1502,8 +1552,7 @@ const server = http.createServer(async (req, res) => {
             if (s.max != null && n > s.max) { errors.push(`${s.label}: höchstens ${s.max}`); continue; }
             final[key] = String(n);
           } else if (key === 'CRON_SCHEDULE') {
-            const parts = val.split(/\s+/);
-            if (parts.length < 5 || parts.length > 6) { errors.push('Zeitplan (Cron): 5 Felder erwartet, z. B. 0 * * * *'); continue; }
+            if (!cron.validate(val)) { errors.push('Zeitplan (Cron): kein gültiger Ausdruck – 5 Felder erwartet, z. B. 0 * * * *'); continue; }
             final[key] = val;
           } else {
             final[key] = val;
@@ -1524,6 +1573,11 @@ const server = http.createServer(async (req, res) => {
           if (s.type === 'secret' && submitted === '') continue; // empty = leave unchanged
           if (final[key] != null && final[key] !== '') process.env[key] = final[key];
           else delete process.env[key];
+        }
+        // The chat id typed in here is the default client's (the pipeline reads
+        // it from the database, see client-config.js).
+        if (Object.prototype.hasOwnProperty.call(updates, 'TELEGRAM_CHAT_ID')) {
+          syncDefaultClientTelegram({ TELEGRAM_CHAT_ID: updates.TELEGRAM_CHAT_ID });
         }
         return sendJson(res, 200, { ok: true });
       }
@@ -1656,7 +1710,9 @@ const server = http.createServer(async (req, res) => {
       // POST /api/backups/restore { file } — restore a backup. Always takes a fresh
       // pre-import safety backup FIRST, so the current state is never lost.
       if (method === 'POST' && pathname === '/api/backups/restore') {
-        if (run.active) return sendJson(res, 409, { error: 'Ein Lauf ist aktiv – bitte zuerst beenden.' });
+        // run.active only knows the run this GUI started; the lock also covers
+        // the scheduler's own run in its separate process.
+        if (run.active || getRunLock()) return sendJson(res, 409, { error: 'Ein Lauf ist aktiv – bitte zuerst beenden bzw. abwarten.' });
         let full;
         try { full = resolveBackupPath(JSON.parse(await readBody(req) || '{}').file); }
         catch (err) { return sendJson(res, 400, { error: err.message }); }
@@ -1741,11 +1797,13 @@ server.listen(PORT, HOST, () => {
 // taken mid-run can capture a stale state. The next 6h tick (or the scheduler, which
 // backs up before its own run) catches up once the run finishes.
 function safeDailyBackup() {
-  if (run.active) {
+  if (run.active || getRunLock()) {
     log('Daily backup deferred — a run is active.');
     return;
   }
   maybeRunDailyBackup().catch(err => log(`Daily backup check failed: ${err.message}`));
 }
+// Installs set up before the chat id was stored per client.
+try { adoptEnvTelegramChat(); } catch (err) { log(`Telegram-Chat-ID nicht übernommen: ${err.message}`); }
 safeDailyBackup();
 setInterval(safeDailyBackup, 6 * 60 * 60 * 1000).unref();

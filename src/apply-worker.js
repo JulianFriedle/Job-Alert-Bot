@@ -13,12 +13,12 @@
 // so the GUI or Telegram acting on the same row at the same moment can never
 // race the worker. Nothing is EVER submitted from any state but `approved`,
 // and even then the kill switch, daily cap and cooldown are checked first.
-import './env.js';
+import { reloadEnv } from './env.js';
 import { mkdirSync, writeFileSync } from 'fs';
 import path from 'path';
 
 import {
-  getNextApplicationByState, getApplicationsByState, getApplicationById, claimApplication,
+  getApplicationsByState, getCredentialRow, getApplicationById, claimApplication,
   updateApplication, logApplicationEvent, getJobById, getClient, setJobEasyApply,
   setApplicationStatus, countSubmittedToday, getLastSubmittedAt, getLibraryAnswers,
   upsertLibraryAnswer,
@@ -51,6 +51,57 @@ const MAX_ATTEMPTS = 3;
 
 function log(msg) {
   console.log(`[${new Date().toISOString()}] [apply-worker] ${msg}`);
+}
+
+// The switches the worker obeys. They are changed in the GUI — another process —
+// so each tick re-reads them from the .env instead of trusting what this
+// long-lived process loaded at startup: turning the dry run back on, or
+// auto-apply off, has to hold for the very next application.
+export const LIVE_SETTINGS = [
+  'AUTO_APPLY_ENABLED', 'APPLY_DRY_RUN', 'APPLY_DAILY_CAP', 'APPLY_COOLDOWN_MINUTES', 'APPLY_HEADFUL',
+];
+
+// ── Login challenges ─────────────────────────────────────────────────────────
+// A challenge (2FA, CAPTCHA, checkpoint, a login the platform turned down) is
+// never solved here, and trying again a tick later only types the password
+// into the same wall — which is what gets an account locked. So a challenged
+// (client, platform) pauses: its applications are skipped until the user logs
+// in successfully or saves new credentials (both move login_state off
+// 'challenge'), or until the pause has run out. The user is told once per pause.
+export const CHALLENGE_PAUSE_MS = 6 * 60 * 60 * 1000;
+const challenged = new Map(); // `${clientId}\u0000${platform}` → time of the challenge (ms)
+const challengeKey = (clientId, platform) => `${clientId}\u0000${platform}`;
+
+// `loginState` is the stored login_state of that (client, platform).
+export function isLoginPaused(clientId, platform, loginState, now = Date.now()) {
+  const key = challengeKey(clientId, platform);
+  const at = challenged.get(key);
+  if (at == null) return false;
+  if (loginState !== 'challenge' || now - at >= CHALLENGE_PAUSE_MS) {
+    challenged.delete(key);
+    return false;
+  }
+  return true;
+}
+
+export function noteLoginChallenge(clientId, platform, now = Date.now()) {
+  challenged.set(challengeKey(clientId, platform), now);
+}
+
+// Test-only.
+export function resetLoginPauses() { challenged.clear(); }
+
+const loginPaused = (app) =>
+  isLoginPaused(app.client_id, app.platform, getCredentialRow(app.client_id, app.platform)?.login_state);
+
+async function onLoginChallenge(app, client, err) {
+  noteLoginChallenge(app.client_id, app.platform);
+  logApplicationEvent(app.id, 'login_challenge', err.message);
+  const hours = Math.round(CHALLENGE_PAUSE_MS / 3600000);
+  await sendInfoToClient(client,
+    `⚠️ ${err.message} Bewerbungen auf ${app.platform} pausieren, bis der Login in der GUI (Zugangsdaten → Login testen) wieder klappt — spätestens in ${hours} Std. wird es erneut versucht.`
+  ).catch(() => {});
+  log(`  Login-Challenge: ${err.message} — ${app.platform} pausiert.`);
 }
 
 const autoApplyEnabled = () => isTruthy(process.env.AUTO_APPLY_ENABLED);
@@ -109,7 +160,9 @@ function tailoredCoverLetter(clientId, jobId) {
 // ── Prepare pass ─────────────────────────────────────────────────────────────
 
 async function preparePass() {
-  const app = getNextApplicationByState('queued');
+  // Oldest first, but never one whose login is paused — and a paused platform
+  // must not hold up the applications behind it.
+  const app = getApplicationsByState('queued').find(a => !loginPaused(a));
   if (!app) return false;
   const job = getJobById(app.client_id, app.job_id);
   const client = getClient(app.client_id);
@@ -183,11 +236,10 @@ async function preparePass() {
     return true;
   } catch (err) {
     if (err instanceof LoginChallengeError) {
-      // Not the application's fault — back to queued, retried next cycle.
+      // Not the application's fault — back to queued, picked up again once
+      // the login pause is over.
       claimApplication(app.id, 'preparing', 'queued');
-      logApplicationEvent(app.id, 'login_challenge', err.message);
-      await sendInfoToClient(client, `⚠️ ${err.message}`).catch(() => {});
-      log(`  Login-Challenge: ${err.message}`);
+      await onLoginChallenge(app, client, err);
     } else if (err instanceof MissingCredentialsError || err instanceof InvalidCredentialsError) {
       // Terminal: retrying with the same missing/wrong credentials would only
       // hammer the platform's login. attempts is pinned so Retry stays blocked.
@@ -224,6 +276,8 @@ async function submitPass() {
       updateApplication(cand.id, { error: 'Job oder Klient nicht mehr vorhanden' });
       return true;
     }
+
+    if (loginPaused(cand)) continue;
 
     // Safety rails BEFORE any browser work.
     const cap = effectiveDailyCap(candClient, cand.platform);
@@ -311,8 +365,7 @@ async function submitPass() {
   } catch (err) {
     if (err instanceof LoginChallengeError) {
       claimApplication(app.id, 'submitting', 'approved'); // retry after manual login
-      logApplicationEvent(app.id, 'login_challenge', err.message);
-      await sendInfoToClient(client, `⚠️ ${err.message}`).catch(() => {});
+      await onLoginChallenge(app, client, err);
     } else if (err instanceof MissingCredentialsError || err instanceof InvalidCredentialsError) {
       claimApplication(app.id, 'submitting', 'failed');
       updateApplication(app.id, { error: err.message, attempts: MAX_ATTEMPTS });
@@ -335,6 +388,7 @@ let ticking = false;
 
 async function tick() {
   if (ticking) return;
+  reloadEnv(LIVE_SETTINGS);
   if (!autoApplyEnabled()) return;
   ticking = true;
   try {

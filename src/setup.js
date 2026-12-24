@@ -13,7 +13,9 @@ import { readFile, writeFile, mkdir } from 'fs/promises';
 import path from 'path';
 
 import { getClient, updateClient, DEFAULT_CLIENT_ID } from './database.js';
+import cron from 'node-cron';
 import { keywordLines } from './filters.js';
+import { syncDefaultClientTelegram } from './client-config.js';
 import { APP_ROOT, CONFIG_DIR as DEFAULT_CONFIG_DIR, DATA_DIR, ENV_FILE } from './paths.js';
 
 // Templates ship with the code; everything the wizard writes goes to the
@@ -647,9 +649,8 @@ async function saveStep(step, incoming, debug) {
       if (max != null && n > max) { errors.push(`${f.label}: höchstens ${max}`); continue; }
       val = String(n);
     }
-    if (f.key === 'CRON_SCHEDULE' && val !== '') {
-      const parts = val.split(/\s+/);
-      if (parts.length < 5 || parts.length > 6) { errors.push('Zeitplan (Cron): 5 Felder erwartet, z. B. 0 * * * *'); continue; }
+    if (f.key === 'CRON_SCHEDULE' && val !== '' && !cron.validate(val)) {
+      errors.push('Zeitplan (Cron): kein gültiger Ausdruck – 5 Felder erwartet, z. B. 0 * * * *'); continue;
     }
 
     if (f.store === 'env') {
@@ -694,7 +695,12 @@ async function saveStep(step, incoming, debug) {
   // the pipeline uses) so untouched fields survive. Non-debug writes go to the
   // default client's DB columns — the store the pipeline actually reads — and
   // to the legacy file, keeping both in sync.
-  if (Object.keys(envUpdates).length) await writeEnv(debug, envUpdates);
+  if (Object.keys(envUpdates).length) {
+    await writeEnv(debug, envUpdates);
+    // Chat id and the Telegram switches also go to the default client — the
+    // store the pipeline reads them from (see client-config.js).
+    if (!debug) syncDefaultClientTelegram(envUpdates);
+  }
 
   if (profile) {
     const merged = mergeDeep((await readStore('profile', debug)) || {}, profile);
