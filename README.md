@@ -51,7 +51,7 @@ src/questions.js          ← Answer library for the apply forms' screening ques
 src/telegram-bot.js       ← Interactive Telegram bot (status reactions, apply approval, answers)
 src/apply.js              ← CLI for tracking applications (npm run apply)
 src/cover-letter.js       ← Plain-text cover letter via Claude (auto-apply fallback, npm run cover-letter)
-src/job-description.js    ← Posting text: extraction from the page (without cookie banners), length limits, truncation check
+src/job-description.js    ← Posting text and location: extraction from the page (without cookie banners), length limits, truncation check
 src/application-docs.js   ← Tailored CV + cover letter: fact base + template + posting → Claude → humanize pass
 src/markdown-doc.js       ← Markdown → HTML for the documents, style lint, file names, plain text
 src/pdf.js                ← HTML → PDF via Playwright's Chromium
@@ -870,6 +870,7 @@ A template without `<span class="zeit">` keeps the single-column layout.
 The AI gets the **full posting** (up to 20,000 characters, cookie banners removed), including the
 contact person and application notes at its end. Postings saved by version 2.4.0 or earlier were cut
 to 4,000 characters: they are loaded once more from the job's page when you create documents for them.
+Career-page postings saved without a location are completed the same way.
 If that fails, the AI is told that the text is incomplete. The relevance analysis still sees the first
 4,000 characters, so its cost per job does not change.
 

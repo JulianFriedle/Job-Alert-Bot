@@ -52,7 +52,7 @@ test('completePosting reloads a cut posting and keeps its score', async () => {
 });
 
 test('completePosting never makes a posting worse and never throws', async () => {
-  const cut = { id: 'c', title: 'T', url: 'https://x', source: 'ACME', description: 'x'.repeat(4000) };
+  const cut = { id: 'c', title: 'T', url: 'https://x', source: 'ACME', location: 'Ulm', description: 'x'.repeat(4000) };
   let calls = 0;
   const fail = async () => { calls++; throw new Error('offline'); };
   assert.equal(await docs.completePosting('default', cut, fail), cut);
@@ -61,6 +61,24 @@ test('completePosting never makes a posting worse and never throws', async () =>
   for (const job of [{ ...cut, source: 'Manuell' }, { ...cut, url: '' }, { ...cut, description: 'kurz' }])
     assert.equal(await docs.completePosting('default', job, fail), job);
   assert.equal(calls, 2, 'complete, manual and link-less jobs are not fetched');
+});
+
+test('completePosting adds a missing location and keeps a complete text', async () => {
+  const text = 'z'.repeat(900);
+  db.saveJob('default', { id: 'noloc', title: 'Referent', url: 'https://x/job/2', description: text, source: 'ACME' });
+  db.markAnalyzed('default', 'noloc', true, 7, 'ok');
+  const job = db.getJobById('default', 'noloc');
+  const out = await docs.completePosting('default', job, async (j) => { j[0].description = 'n'.repeat(950); j[0].location = 'Ditzingen, Deutschland'; });
+  assert.equal(out.location, 'Ditzingen, Deutschland');
+  assert.equal(out.description, text, 'a complete text is not replaced');
+  const stored = db.getJobById('default', 'noloc');
+  assert.deepEqual([stored.location, stored.description, stored.score], ['Ditzingen, Deutschland', text, 7]);
+
+  const gone = { ...job, location: '' };
+  const err = async (j) => { j[0].description = 'Stelle nicht mehr verfügbar'; j[0].location = 'Nirgendwo'; };
+  assert.equal(await docs.completePosting('default', gone, err), gone, 'an expired page changes nothing');
+  const board = { ...gone, platform: 'linkedin' };
+  assert.equal(await docs.completePosting('default', board, async () => { throw new Error('must not fetch'); }), board);
 });
 
 test('the prompt says when a posting is cut off and where the template comes from', () => {
@@ -100,5 +118,22 @@ test('extractPostingText drops cookie banners and separates blocks', async (t) =
     const wrappedBody = await text(`<div class="cookie-consent-page"><div id="cookie-bar">Cookies akzeptieren</div><div>${posting}</div></div>`);
     assert.match(wrappedBody, /Frau Muster/, 'a wrapper around the whole page is not mistaken for a banner');
     assert.doesNotMatch(wrappedBody, /Cookies akzeptieren/);
+  } finally { await browser.close(); }
+});
+
+test('extractPostingLocation reads schema.org data, then Workday', async (t) => {
+  let browser;
+  try { browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_PATH || undefined }); }
+  catch { return t.skip('no Chromium installed'); }
+  try {
+    const page = await browser.newPage();
+    const loc = async (html) => { await page.setContent(html); return page.evaluate(d.extractPostingLocation); };
+    const ld = (o) => `<script type="application/ld+json">${JSON.stringify(o)}</script>`;
+    const place = (addressLocality, addressCountry) => ({ '@type': 'Place', address: { addressLocality, addressCountry } });
+
+    assert.equal(await loc(ld({ '@type': 'JobPosting', jobLocation: place('Ditzingen', 'Deutschland') })), 'Ditzingen, Deutschland');
+    assert.equal(await loc(ld({ '@graph': [{ '@type': 'WebPage' }, { '@type': 'JobPosting', jobLocation: [place('Ulm', { name: 'DE' }), place('Bonn')] }] })), 'Ulm, DE / Bonn');
+    assert.equal(await loc('<script type="application/ld+json">{kaputt</script><div data-automation-id="locations"><dl><dt>locations</dt><dd>Ditzingen</dd></dl></div>'), 'Ditzingen');
+    assert.equal(await loc(ld({ '@type': 'Organization', address: { addressLocality: 'Berlin' } })), '', 'the company address is not the job location');
   } finally { await browser.close(); }
 });
