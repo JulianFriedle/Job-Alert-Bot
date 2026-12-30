@@ -79,3 +79,30 @@ export function extractPostingText() {
   }
   return document.body ? textOf(document.body) : '';
 }
+
+// Runs in the browser (page.evaluate) — must stay self-contained. Many career
+// pages ship schema.org data for search engines ("JobPosting"); Workday also
+// shows the location next to the text, outside the description element.
+export function extractPostingLocation() {
+  const clean = (v) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : '');
+  const nameOf = (v) => clean(typeof v === 'object' && v ? v.name : v);
+  const list = (v) => (Array.isArray(v) ? v : v ? [v] : []);
+  const places = [];
+  for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+    let data;
+    try { data = JSON.parse(script.textContent); } catch { continue; }
+    for (const node of list(data).flatMap(d => [d, ...list(d?.['@graph'])])) {
+      if (!list(node?.['@type']).includes('JobPosting')) continue;
+      for (const place of list(node.jobLocation)) {
+        const a = place?.address;
+        const text = typeof a === 'string' ? clean(a)
+          : [clean(a?.addressLocality), nameOf(a?.addressCountry)].filter(Boolean).join(', ');
+        if (text) places.push(text);
+      }
+    }
+  }
+  if (!places.length) {
+    for (const el of document.querySelectorAll('[data-automation-id="locations"] dd')) places.push(clean(el.textContent));
+  }
+  return [...new Set(places.filter(Boolean))].slice(0, 5).join(' / ').slice(0, 200);
+}

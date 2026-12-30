@@ -754,11 +754,12 @@ export function reopenForAnalysis(clientId, ids) {
   db.transaction(() => { for (const id of ids) stmt.run(clientId, id); })();
 }
 
-// Replace only the text of a job, keeping its score and status — for a posting
-// that was analyzed already and is merely completed (see application-docs.js).
-export function setJobDescription(clientId, id, description) {
-  db.prepare('UPDATE jobs SET description = ? WHERE client_id = ? AND id = ?')
-    .run(description ?? '', clientId, id);
+// Replace only the text and location of a job, keeping its score and status —
+// for a posting that was analyzed already and is merely completed (see
+// application-docs.js).
+export function setPostingDetails(clientId, id, { description, location }) {
+  db.prepare('UPDATE jobs SET description = ?, location = ? WHERE client_id = ? AND id = ?')
+    .run(description ?? '', location ?? '', clientId, id);
 }
 
 export function updateJobDescription(clientId, id, description) {

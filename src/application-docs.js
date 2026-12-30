@@ -13,7 +13,7 @@ import { readFileSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-import { getClient, getJobById, createDocument, updateDocument, getLatestDocument, setJobDescription, getClientAssets } from './database.js';
+import { getClient, getJobById, createDocument, updateDocument, getLatestDocument, setPostingDetails, getClientAssets } from './database.js';
 import { getPrompts } from './client-config.js';
 import { setFrontmatter, lintDocument, renderDocumentHtml } from './markdown-doc.js';
 import { isTruncatedDescription, isBetterDescription } from './job-description.js';
@@ -180,17 +180,27 @@ export async function humanizeMarkdown(markdown, prompts) {
 // ── Checks around the generation ─────────────────────────────────────────────
 
 // Postings saved before the full text was stored are cut off, and with them
-// usually the contact person. Load such a page once more before writing. Best
+// usually the contact person; others were saved without a location, which the
+// letter's address needs. Load such a page once more before writing. Best
 // effort: if it fails, the prompt says that the text is incomplete.
 export async function completePosting(clientId, job, fetchDescriptions) {
-  if (!job.url || job.source === 'Manuell' || !isTruncatedDescription(job.description)) return job;
+  const cut = isTruncatedDescription(job.description);
+  const noLocation = !job.location && !job.platform;
+  if (!job.url || job.source === 'Manuell' || !(cut || noLocation)) return job;
   const fresh = { ...job, description: '' };
   try { await fetchDescriptions([fresh]); }
   catch (err) { log(`Anzeige konnte nicht neu geladen werden: ${err.message.split('\n')[0]}`); return job; }
-  if (!isBetterDescription(fresh.description, job.description)) return job;
-  setJobDescription(clientId, job.id, fresh.description);
-  log(`Anzeige "${job.title}" vollständig nachgeladen (${fresh.description.length} Zeichen)`);
-  return { ...job, description: fresh.description };
+  // A page that no longer shows the posting says nothing about its location either.
+  if (!isBetterDescription(fresh.description, job.description) && fresh.description !== job.description) return job;
+  const done = {
+    ...job,
+    description: cut ? fresh.description : job.description,
+    location: job.location || fresh.location || '',
+  };
+  if (done.description === job.description && done.location === (job.location || '')) return job;
+  setPostingDetails(clientId, job.id, done);
+  log(`Anzeige "${job.title}" ergänzt (${done.description.length} Zeichen, Ort: ${done.location || 'k. A.'})`);
+  return done;
 }
 
 const MAX_PAGES = { cv: 2, cover: 1 };

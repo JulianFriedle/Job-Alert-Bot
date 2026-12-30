@@ -16,7 +16,7 @@ import { createCrossChannelDedup } from './job-identity.js';
 import { learnJobUrlPattern } from './job-url-pattern.js';
 import { isPersonioUrl, fetchPersonioJobs } from './scrapers/personio.js';
 import { CONFIG_DIR } from './paths.js';
-import { capDescription, extractPostingText } from './job-description.js';
+import { capDescription, extractPostingText, extractPostingLocation } from './job-description.js';
 
 
 function log(msg) {
@@ -1200,6 +1200,8 @@ async function fetchDescriptionBatch(jobs, { gentle, concurrency, minGapMs, jitt
         await page.waitForTimeout(gentle ? 300 : 600);
 
         job.description = capDescription(await page.evaluate(extractPostingText));
+        // The listing's own location wins; many listings don't carry one.
+        if (!job.location) job.location = await page.evaluate(extractPostingLocation).catch(() => '');
         log(`  ${progress} ${job.title} (${job.description.length} chars)`);
       } catch (err) {
         // See above: an abort closes the browser, so pending fetches throw.
