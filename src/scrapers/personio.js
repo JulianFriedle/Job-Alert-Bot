@@ -12,6 +12,7 @@
 // asked for (`personioFeed: true`) or as a fallback when the page fails or
 // yields nothing — see scrapeCareerSource in src/scraper.js.
 import { decodeEntities } from './indeed.js';
+import { capDescription } from '../job-description.js';
 
 export function isPersonioUrl(url) {
   try { return /(^|\.)jobs\.personio\.(de|com)$/i.test(new URL(url).hostname); }
@@ -68,7 +69,7 @@ export function parsePersonioXml(xml, siteUrl, companyName = '') {
       url: `${origin}/job/${encodeURIComponent(id)}`,
       location: [...new Set(offices)].join(', '),
       company: tag(own, 'subcompany') || companyName,
-      description: sections.join('\n\n').slice(0, 4000),
+      description: capDescription(sections.join('\n\n')),
       viaFeed: true,   // see findJobIdBySourceTitle in the scheduler
     });
   }

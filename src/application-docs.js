@@ -13,9 +13,11 @@ import { readFileSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-import { getClient, getJobById, createDocument, updateDocument, getLatestDocument } from './database.js';
+import { getClient, getJobById, createDocument, updateDocument, getLatestDocument, setJobDescription, getClientAssets } from './database.js';
 import { getPrompts } from './client-config.js';
-import { setFrontmatter, lintDocument } from './markdown-doc.js';
+import { setFrontmatter, lintDocument, renderDocumentHtml } from './markdown-doc.js';
+import { isTruncatedDescription, isBetterDescription } from './job-description.js';
+import { renderPdf, countPdfPages } from './pdf.js';
 import { writerModel } from './models.js';
 
 const TEMPLATES_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'templates');
@@ -61,7 +63,7 @@ const ANSWER_FORMAT = `Antworte ausschließlich in diesem Format, ohne Text davo
 (das vollständige Markdown-Dokument, inklusive Frontmatter, HTML-Elementen und Kommentaren der Vorlage)
 </dokument>
 <fehlend>
-(eine Angabe pro Zeile, die für diese Stelle hilfreich wäre, aber in der Faktenbasis fehlt; leer lassen, wenn nichts fehlt)
+(eine Angabe pro Zeile, die für diese Stelle hilfreich wäre, aber in der Faktenbasis oder in der Stellenanzeige fehlt; leer lassen, wenn nichts fehlt)
 </fehlend>`;
 
 const HUMANIZE_FORMAT = `Du bekommst ein fertiges Dokument als Markdown mit Frontmatter und HTML-Elementen.
@@ -76,14 +78,22 @@ function formatDate(d = new Date()) {
   return d.toLocaleDateString('de-DE', { day: 'numeric', month: 'long', year: 'numeric' });
 }
 
+const TRUNCATED_NOTE = '[Hinweis: Der Text der Anzeige ist hier abgeschnitten. Ansprechperson und Bewerbungshinweise stehen oft am Ende. Melde das als fehlende Angabe, statt anzunehmen, dass keine Ansprechperson genannt ist.]';
+
+// Career-page jobs often carry no company; the source is then the company's own
+// page and named after it. Job boards and manual jobs say nothing that way.
+function companyOf(job) {
+  return job.company || (job.platform || job.source === 'Manuell' ? '' : job.source) || '';
+}
+
 function jobBlock(job) {
   return `Stellenanzeige:
 Titel: ${job.title || 'k. A.'}
-Unternehmen: ${job.company || 'k. A.'}
+Unternehmen: ${companyOf(job) || 'k. A.'}
 Standort: ${job.location || 'k. A.'}
 URL: ${job.url || 'k. A.'}
 Beschreibung:
-${(job.description || '').trim() || 'k. A. (nur Titel und Unternehmen bekannt)'}`;
+${(job.description || '').trim() || 'k. A. (nur Titel und Unternehmen bekannt)'}${isTruncatedDescription(job.description) ? `\n\n${TRUNCATED_NOTE}` : ''}`;
 }
 
 // System blocks: the rules, then the fact base. The fact base is the same for
@@ -96,7 +106,7 @@ export function buildSystem(prompts, factbase) {
   ];
 }
 
-export function buildDocumentPrompt({ kind, prompts, template, job, notes = '', cvMarkdown = '', today = new Date() }) {
+export function buildDocumentPrompt({ kind, prompts, template, job, notes = '', cvMarkdown = '', templateIsDefault = false, today = new Date() }) {
   const parts = [
     `Heutiges Datum: ${formatDate(today)}`,
     jobBlock(job),
@@ -104,7 +114,11 @@ export function buildDocumentPrompt({ kind, prompts, template, job, notes = '', 
   if (kind === 'cover' && cvMarkdown) {
     parts.push(`Der für diese Stelle angepasste Lebenslauf (das Anschreiben soll dazu passen und darauf verweisen):\n\n${cvMarkdown}`);
   }
-  parts.push(`Basis-Vorlage (${KIND_NAME[kind]}):\n\n${template}`);
+  // The bundled example carries made-up content, the user's own template does not.
+  const origin = templateIsDefault
+    ? 'anonymes Beispiel: nur Aufbau und Layout übernehmen, keine Inhalte'
+    : 'vom Bewerber geprüft: Inhalte gelten als belegt';
+  parts.push(`Basis-Vorlage (${KIND_NAME[kind]}, ${origin}):\n\n${template}`);
   if (notes) parts.push(`Hinweise des Bewerbers für diese Bewerbung (unbedingt berücksichtigen):\n${notes}`);
   parts.push(`Aufgabe:\n${kind === 'cv' ? prompts.cvInstructions : prompts.coverDocInstructions}`);
   parts.push(ANSWER_FORMAT);
@@ -147,10 +161,10 @@ async function callClaude({ system, user }) {
   return response.content.filter(b => b.type === 'text').map(b => b.text).join('');
 }
 
-async function writeDocument({ kind, prompts, factbase, template, job, notes, cvMarkdown }) {
+async function writeDocument({ kind, prompts, factbase, template, templateIsDefault, job, notes, cvMarkdown }) {
   const text = await callClaude({
     system: buildSystem(prompts, factbase),
-    user: buildDocumentPrompt({ kind, prompts, template, job, notes, cvMarkdown }),
+    user: buildDocumentPrompt({ kind, prompts, template, templateIsDefault, job, notes, cvMarkdown }),
   });
   return parseDocumentAnswer(text);
 }
@@ -161,6 +175,42 @@ export async function humanizeMarkdown(markdown, prompts) {
     user: markdown,
   });
   return parseDocumentAnswer(text).markdown;
+}
+
+// ── Checks around the generation ─────────────────────────────────────────────
+
+// Postings saved before the full text was stored are cut off, and with them
+// usually the contact person. Load such a page once more before writing. Best
+// effort: if it fails, the prompt says that the text is incomplete.
+export async function completePosting(clientId, job, fetchDescriptions) {
+  if (!job.url || job.source === 'Manuell' || !isTruncatedDescription(job.description)) return job;
+  const fresh = { ...job, description: '' };
+  try { await fetchDescriptions([fresh]); }
+  catch (err) { log(`Anzeige konnte nicht neu geladen werden: ${err.message.split('\n')[0]}`); return job; }
+  if (!isBetterDescription(fresh.description, job.description)) return job;
+  setJobDescription(clientId, job.id, fresh.description);
+  log(`Anzeige "${job.title}" vollständig nachgeladen (${fresh.description.length} Zeichen)`);
+  return { ...job, description: fresh.description };
+}
+
+const MAX_PAGES = { cv: 2, cover: 1 };
+
+// The model cannot see the layout, so the length rule in the prompt alone is
+// not reliable. Returns a note for the user, or null when the length is fine.
+export function pageLimitNote(kind, pages) {
+  if (!(pages > MAX_PAGES[kind])) return null;
+  const max = MAX_PAGES[kind] === 1 ? 'eine Seite' : `${MAX_PAGES[kind]} Seiten`;
+  return `${KIND_NAME[kind]} ist ${pages} Seiten lang, vorgesehen ist höchstens ${max}. Bitte kürzen (✎ Bearbeiten).`;
+}
+
+async function checkPageLimit(clientId, kind, markdown) {
+  try {
+    const html = renderDocumentHtml(markdown, { css: documentCss(kind), assets: getClientAssets(clientId) });
+    return pageLimitNote(kind, countPdfPages(await renderPdf(html)));
+  } catch (err) {
+    log(`Seitenzahl nicht geprüft: ${err.message.split('\n')[0]}`);
+    return null;
+  }
 }
 
 // ── Generation jobs (in-memory status, polled by the GUI) ─────────────────────
@@ -179,7 +229,7 @@ export function getGenerationStatus(clientId, jobId) {
 // job); everything after that runs in the background.
 export function startGeneration(clientId, jobId, { kinds = ['cv', 'cover'], notes = '' } = {}) {
   const client = getClient(clientId);
-  const job = getJobById(clientId, jobId);
+  let job = getJobById(clientId, jobId);
   if (!client || !job) throw Object.assign(new Error('Job nicht gefunden'), { status: 404 });
   if (!client.factbase_md || !client.factbase_md.trim())
     throw Object.assign(new Error('Keine Faktenbasis hinterlegt (Profil → Bewerbungsunterlagen).'), { status: 400 });
@@ -200,21 +250,26 @@ export function startGeneration(clientId, jobId, { kinds = ['cv', 'cover'], note
     const prompts = getPrompts(clientId);
     const doHumanize = humanizeEnabled();
     let cvMarkdown = '';
+    // Imported on demand: only this path needs the scraper.
+    job = await completePosting(clientId, job, async (jobs) => (await import('./scraper.js')).fetchDescriptions(jobs));
     for (const kind of wanted) {
       status.step = `${kind}:write`;
       log(`${KIND_NAME[kind]} für "${job.title}" (${job.company || job.source}) wird erstellt…`);
       // A cover letter written without a fresh CV still lines up with the
       // latest stored one, if any.
       if (kind === 'cover' && !cvMarkdown) cvMarkdown = getLatestDocument(clientId, jobId, 'cv')?.markdown || '';
+      const tpl = getTemplate(client, kind);
       const { markdown, missing } = await writeDocument({
         kind, prompts, factbase: client.factbase_md, job, notes,
-        template: getTemplate(client, kind).markdown, cvMarkdown,
+        template: tpl.markdown, templateIsDefault: tpl.isDefault, cvMarkdown,
       });
-      let final = setFrontmatter(markdown, { firma: job.company || null, stelle: job.title || null });
+      let final = setFrontmatter(markdown, { firma: companyOf(job) || null, stelle: job.title || null });
       if (doHumanize) {
         status.step = `${kind}:humanize`;
         final = await humanizeMarkdown(final, prompts);
       }
+      const tooLong = await checkPageLimit(clientId, kind, final);
+      if (tooLong) missing.unshift(tooLong);
       const doc = createDocument(clientId, { job_id: jobId, kind, markdown: final, missing, notes: notes || null, humanized: doHumanize });
       if (kind === 'cv') cvMarkdown = doc.markdown;
       const issues = lintDocument(final).length;

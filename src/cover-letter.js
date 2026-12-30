@@ -19,7 +19,7 @@ Titel: ${job.title || 'k.A.'}
 Unternehmen: ${job.company || 'k.A.'}
 Standort: ${job.location || 'k.A.'}
 Beschreibung:
-${(job.description || 'k.A.').slice(0, 4000)}${notesBlock}
+${job.description || 'k.A.'}${notesBlock}
 
 Aufgabe:
 ${instructions}${languageLine ? `\n\n${languageLine}` : ''}`;
