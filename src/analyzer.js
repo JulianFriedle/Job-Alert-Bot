@@ -3,6 +3,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { getClientConfig } from './client-config.js';
 import { analyzerLanguageLine } from './prompts.js';
 import { analyzerModel } from './models.js';
+import { ANALYZER_DESCRIPTION_CHARS } from './job-description.js';
 
 const DEFAULT_MIN_RELEVANCE_SCORE = Number(process.env.MIN_RELEVANCE_SCORE) || 4;
 const MAX_RETRIES = 3;
@@ -48,7 +49,7 @@ function buildJobBlock(job, instructions, languageLine = '') {
 Title: ${job.title || 'N/A'}
 Company: ${job.company || 'N/A'}
 Location: ${job.location || 'N/A'}
-Description: ${(job.description || 'N/A').slice(0, 4000)}
+Description: ${(job.description || 'N/A').slice(0, ANALYZER_DESCRIPTION_CHARS)}
 
 ${instructions}${languageLine ? `\n\n${languageLine}` : ''}
 

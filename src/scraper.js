@@ -16,6 +16,7 @@ import { createCrossChannelDedup } from './job-identity.js';
 import { learnJobUrlPattern } from './job-url-pattern.js';
 import { isPersonioUrl, fetchPersonioJobs } from './scrapers/personio.js';
 import { CONFIG_DIR } from './paths.js';
+import { capDescription, extractPostingText } from './job-description.js';
 
 
 function log(msg) {
@@ -510,7 +511,7 @@ function extractJobsFromJson(json, sourceUrl, sourceName, jobsMap) {
       // real description fetch and starve the analyzer.
       const bodyRaw = item.content || item.jobDescription || item.description || '';
       const body = String(bodyRaw).replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
-      const description = body.length >= 300 ? body.slice(0, 4000) : '';
+      const description = body.length >= 300 ? capDescription(body) : '';
 
       jobsMap.set(fullUrl, { title, url: fullUrl, location, company: sourceName, description });
       added++;
@@ -1130,35 +1131,6 @@ export async function scrapeSource(source) {
 }
 
 // Extract the main description text from an already-loaded detail page.
-async function extractDescriptionText(page) {
-  return page.evaluate(() => {
-    const selectors = [
-      // Job-board platforms (LinkedIn guest, StepStone, Indeed)
-      '.show-more-less-html__markup', '.description__text',
-      '[data-at="job-ad-content"]', '#jobDescriptionText',
-      '[class*="job-description"]', '[class*="jobDescription"]',
-      '[class*="job-detail"]',      '[class*="jobDetail"]',
-      '[class*="vacancy-body"]',    '[class*="position-description"]',
-      '[class*="job-content"]',     '[class*="jobContent"]',
-      '[class*="job-body"]',        '[class*="requisition"]',
-      'article', 'main',
-    ];
-    for (const sel of selectors) {
-      const el = document.querySelector(sel);
-      if (!el) continue;
-      const clone = el.cloneNode(true);
-      for (const tag of clone.querySelectorAll(
-        'nav, header, footer, script, style, noscript, ' +
-        '[class*="apply"], [class*="share"], [class*="social"], ' +
-        'button, iframe, [aria-hidden="true"]'
-      )) tag.remove();
-      const text = clone.textContent?.replace(/\s+/g, ' ').trim();
-      if (text && text.length > 150) return text;
-    }
-    return document.body.textContent?.replace(/\s+/g, ' ').trim() || '';
-  });
-}
-
 // LinkedIn job views authwall fresh sessions; the guest jobPosting endpoint
 // serves the same card (incl. description) without login.
 function descriptionUrl(job) {
@@ -1227,8 +1199,7 @@ async function fetchDescriptionBatch(jobs, { gentle, concurrency, minGapMs, jitt
         if (!gentle) await page.waitForLoadState('networkidle', { timeout: 12000 }).catch(() => {});
         await page.waitForTimeout(gentle ? 300 : 600);
 
-        const description = await extractDescriptionText(page);
-        job.description = description.slice(0, 4000);
+        job.description = capDescription(await page.evaluate(extractPostingText));
         log(`  ${progress} ${job.title} (${job.description.length} chars)`);
       } catch (err) {
         // See above: an abort closes the browser, so pending fetches throw.
@@ -1356,7 +1327,7 @@ export function withSnippetFallback(job, aborted = isAborted()) {
   const snippet = String(job.snippet ?? '');
   const description = String(job.description ?? '');
   if (snippet && isThinDescription(description) && snippet.length > description.trim().length) {
-    job.description = snippet.slice(0, 4000);
+    job.description = capDescription(snippet);
   }
   return job;
 }

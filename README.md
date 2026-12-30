@@ -51,6 +51,7 @@ src/questions.js          ← Answer library for the apply forms' screening ques
 src/telegram-bot.js       ← Interactive Telegram bot (status reactions, apply approval, answers)
 src/apply.js              ← CLI for tracking applications (npm run apply)
 src/cover-letter.js       ← Plain-text cover letter via Claude (auto-apply fallback, npm run cover-letter)
+src/job-description.js    ← Posting text: extraction from the page (without cookie banners), length limits, truncation check
 src/application-docs.js   ← Tailored CV + cover letter: fact base + template + posting → Claude → humanize pass
 src/markdown-doc.js       ← Markdown → HTML for the documents, style lint, file names, plain text
 src/pdf.js                ← HTML → PDF via Playwright's Chromium
@@ -835,8 +836,8 @@ in your own layout. Everything is per client and lives in the database (backups 
 
 | Part | What it is |
 |---|---|
-| **Fact base** | Everything about you as Markdown: positions with several phrasing/achievement building blocks each, education, skills, notes for the AI (e.g. the story your career tells). It is the **only source of facts**: the AI picks and rephrases, it never invents numbers, titles, employers, dates or skills. Whatever it would have needed but couldn't find is listed as *missing* next to the document. |
-| **Base templates** | The CV and the cover letter as Markdown with a little HTML (header with photo, signature block). The AI keeps this structure and swaps the content. Until you save your own, an anonymous example from `templates/` is used. **Vorschau** renders the saved template. |
+| **Fact base** | Everything about you as Markdown: positions with several phrasing/achievement building blocks each, education, skills, notes for the AI (e.g. the story your career tells). It is the **only source of facts**: the AI picks and rephrases, it never invents numbers, titles, employers, dates or skills. Whatever it would have needed but couldn't find is listed under *Bitte prüfen* next to the document. |
+| **Base templates** | The CV and the cover letter as Markdown with a little HTML (header with photo, signature block). The AI keeps this structure, order and length and tailors the content. Your own template counts as checked by you, so its facts may be used like the fact base. Until you save your own, an anonymous example from `templates/` is used. **Vorschau** renders the saved template. |
 | **Images** | Photo and signature (PNG/JPEG/WebP). They replace `foto.png` / `unterschrift.png` in the templates. |
 
 Layout comes from `templates/lebenslauf.css` and `templates/anschreiben.css` (A4, print CSS).
@@ -860,10 +861,17 @@ A template without `<span class="zeit">` keeps the single-column layout.
    each followed by the **humanize pass** that strips AI phrasing (`DOCS_HUMANIZE`). The number
    of API calls is shown next to the button — 4 for both documents with humanize.
 3. Review the A4 preview. Style notes flag a dash in running text or a leftover `[placeholder]`;
-   missing facts are listed above the preview.
+   **Bitte prüfen** above the preview lists missing facts and warns when the PDF is longer than
+   two pages (CV) or one page (cover letter).
 4. **✎ Bearbeiten** edits the Markdown directly (no AI call), **↻ Humanize** runs one more pass,
    **📋 Text** copies the plain text (for application forms), **⬇ PDF** downloads
    `YYYY-MM-DD_firmenslug_Lebenslauf.pdf`. Every generation is kept as a version.
+
+The AI gets the **full posting** (up to 20,000 characters, cookie banners removed), including the
+contact person and application notes at its end. Postings saved by version 2.4.0 or earlier were cut
+to 4,000 characters: they are loaded once more from the job's page when you create documents for them.
+If that fails, the AI is told that the text is incomplete. The relevance analysis still sees the first
+4,000 characters, so its cost per job does not change.
 
 The **✓ Als beworben markieren** button in the top-right sets the job's status to *applied*
 without leaving the window — together with the stored documents that is your application log.
@@ -953,7 +961,7 @@ field stored for a job, including the full job description:
 | Zusammenfassung | One-sentence Claude summary |
 | URL | Link to the posting |
 | ID | Job ID for `npm run apply` |
-| Beschreibung | Full job description text |
+| Beschreibung | Full job description text (up to 20,000 characters) |
 
 Format notes: UTF-8 **with BOM** and **semicolon**-separated, so a double-click opens it in a
 German/European Excel with umlauts intact. Fields containing separators, quotes or line breaks

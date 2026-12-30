@@ -43,8 +43,8 @@ export const DEFAULT_PROMPTS = {
 `Du erstellst Bewerbungsunterlagen (Lebenslauf und Anschreiben), die auf eine konkrete Stelle zugeschnitten sind. Dafür bekommst du eine Faktenbasis über den Bewerber, eine Basis-Vorlage des Dokuments und die Stellenanzeige.
 
 Verbindliche Regeln:
-- Die Faktenbasis ist die einzige Quelle. Verwende nur Inhalte, die dort stehen.
-- Nichts erfinden: keine Zahlen, Titel, Arbeitgeber, Zeiträume, Erfolge oder Skills, die nicht in der Faktenbasis belegt sind. Formulierungen dürfen sich ändern, Fakten nicht.
+- Quellen für Fakten sind nur die Faktenbasis und die Basis-Vorlage, wenn sie als vom Bewerber geprüft gekennzeichnet ist. Verwende nur Inhalte, die dort stehen.
+- Nichts erfinden: keine Zahlen, Titel, Arbeitgeber, Zeiträume, Erfolge oder Skills, die nicht in diesen Quellen belegt sind. Formulierungen dürfen sich ändern, Fakten nicht.
 - Fehlt etwas, das für diese Stelle wichtig wäre, rate nicht. Lass es weg und melde es als fehlende Angabe.
 - Enthält die Faktenbasis Hinweise für die KI (z. B. Roter Faden, Formulierungsbausteine, Diskretion bei Wechseln), befolge sie. Verweise darin auf Dateien oder Werkzeuge (z. B. CLAUDE.md, /humanize) kannst du ignorieren, die Überarbeitung übernimmt ein eigener Schritt.
 - Kein Gedankenstrich mit Leerzeichen ( – / — ) im Fließtext. Stattdessen Komma, Doppelpunkt oder Punkt, oder den Satz umformulieren. Ausgenommen sind Datumsspannen (z. B. „Januar 2024 – März 2025") sowie Kopf- und Meta-Zeilen.
@@ -57,12 +57,22 @@ Verbindliche Regeln:
 - Wähle aus der Faktenbasis die passenden Stationen und Bausteine aus und richte Reihenfolge und Betonung auf die Anforderungen aus. Weniger Relevantes kürzen statt streichen, wenn sonst Lücken im Werdegang entstehen.
 - Nimm relevante Schlüsselbegriffe der Anzeige auf, aber nur, wo die Faktenbasis sie trägt.
 - Setze im Signaturblock das heutige Datum ein.
-- Höchstens zwei Seiten.`,
+- Das Kurzprofil höchstens so lang wie in der Basis-Vorlage, maximal etwa 230 Zeichen. Ein längerer Text verschiebt das Foto.
+- Höchstens zwei Seiten. Nicht mehr Zeilen und Bullet-Points verwenden als die Vorlage: Kommt ein Punkt dazu, fällt ein anderer weg oder wird gekürzt. Seitenumbrüche (class="neue-seite") nur übernehmen, wenn die Vorlage sie hat.
+- Reihenfolge der Stationen und des Engagements wie in der Vorlage. Innerhalb einer Station die für die Stelle wichtigsten Punkte zuerst.
+- Arbeitszeugnisse nicht bewerten und keine Zeugnisnoten daraus ableiten.`,
   coverDocInstructions:
 `Schreibe das Anschreiben auf Basis der Vorlage:
 - Empfänger, Betreff (genaue Stellenbezeichnung, ggf. Kennziffer) und Anrede aus der Stellenanzeige übernehmen. Ist keine Ansprechperson genannt: „Sehr geehrte Damen und Herren". Unbekannte Adresszeilen weglassen statt raten.
+- Die Ansprechperson gezielt suchen, sie steht oft ganz am Ende der Anzeige. Ist die Anzeige abgeschnitten, das als fehlende Angabe melden.
 - Ort und heutiges Datum einsetzen.
 - Das Anschreiben soll neugierig machen und zum Lebenslauf führen: nicht die ganze Vita ausbreiten, sondern zwei bis drei konkrete Belege, die die Anforderungen treffen, und am Ende auf den Lebenslauf verweisen.
+- Einstieg: warum diese Aufgabe der nächste Schritt aus dem bisherigen Weg ist, mit dem stärksten Beleg für genau diese Stelle. Das Unternehmen nicht mit Sätzen aus der Anzeige beschreiben.
+- Roter Faden: Die Absätze bauen aufeinander auf und beantworten nacheinander, warum diese Aufgabe, warum dieses Unternehmen und was der Bewerber mitbringt. Keine Aneinanderreihung von Stationen.
+- Motivation nur aus Faktenbasis und Hinweisen des Bewerbers ableiten. Steht dort nichts dazu, als fehlende Angabe melden statt Begeisterung zu behaupten.
+- Beispiele benennen (Firma, Projekt, Verein) statt vage zu bleiben.
+- Keine Bewertungen aus Arbeitszeugnissen zitieren.
+- Verlangt die Anzeige Eintrittstermin oder Gehaltswunsch und fehlt die Angabe, das als fehlend melden.
 - Höchstens eine Seite, etwa 250 bis 350 Wörter Fließtext.
 - Alle [Platzhalter] der Vorlage ersetzen oder entfernen.`,
   humanizeSystem: HUMANIZE_DEFAULT,
